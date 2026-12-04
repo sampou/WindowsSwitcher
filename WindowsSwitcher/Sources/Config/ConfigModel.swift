@@ -82,6 +82,15 @@ struct HotKeyConfig: Codable, Equatable {
     }
 }
 
+/// 状态栏图标风格。
+///
+/// monochrome（默认）使用 SF Symbol 模板图像，自动适配菜单栏明暗；
+/// colorful 绘制应用图标原样的彩色样式。
+enum StatusBarIconStyle: String, Codable, Equatable, CaseIterable {
+    case monochrome
+    case colorful
+}
+
 struct AppearanceConfig: Codable, Equatable {
     var panelOpacity: Double = 0.95
     var panelCornerRadius: Double = 12
@@ -91,10 +100,11 @@ struct AppearanceConfig: Codable, Equatable {
     var switcherColumns: Int = 0  // 切换器每行列数，0表示自动计算
     var theme: AppTheme = .auto
     var language: AppLanguage = .system
+    var statusBarIconStyle: StatusBarIconStyle = .monochrome  // 状态栏图标：黑白色（默认）/彩色
 
     private enum CodingKeys: String, CodingKey {
         case panelOpacity, panelCornerRadius, previewWidth, previewHeight
-        case previewSize, switcherColumns, theme, language
+        case previewSize, switcherColumns, theme, language, statusBarIconStyle
     }
 
     init() {}
@@ -109,6 +119,7 @@ struct AppearanceConfig: Codable, Equatable {
         switcherColumns = try container.decodeIfPresent(Int.self, forKey: .switcherColumns) ?? 0
         theme = try container.decodeIfPresent(AppTheme.self, forKey: .theme) ?? .auto
         language = try container.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .system
+        statusBarIconStyle = try container.decodeIfPresent(StatusBarIconStyle.self, forKey: .statusBarIconStyle) ?? .monochrome
     }
 }
 

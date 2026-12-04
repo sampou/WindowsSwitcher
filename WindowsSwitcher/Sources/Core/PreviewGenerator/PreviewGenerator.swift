@@ -371,7 +371,11 @@ final class PreviewGenerator: PreviewCacheInvalidating, @unchecked Sendable {
                 Self.captureWindowSync(windowID, size: size)
             }
         }
-        guard !Task.isCancelled, let image else { return nil }
+        // 截图已经完成（inflight 任务独立于调用方，不受面板取消影响）：
+        // 无论调用方任务是否已被取消，都必须写入缓存。
+        // 否则用户快速划过程序坞时，每次悬停的截图都随任务取消被丢弃，
+        // 下次悬停依旧未命中、依旧先显示占位小图标——表现为"卡片小缩略图反复出现"。
+        guard let image else { return nil }
         updateSyncCache(for: window, image: image)
         Task { [cache] in await cache.set(image, for: windowID) }
         return image
@@ -386,7 +390,11 @@ final class PreviewGenerator: PreviewCacheInvalidating, @unchecked Sendable {
                 Self.captureWindowSync(windowID, size: size)
             }
         }
-        guard !Task.isCancelled, let image else { return nil }
+        // 截图已经完成（inflight 任务独立于调用方，不受面板取消影响）：
+        // 无论调用方任务是否已被取消，都必须写入缓存。
+        // 否则用户快速划过程序坞时，每次悬停的截图都随任务取消被丢弃，
+        // 下次悬停依旧未命中、依旧先显示占位小图标——表现为"卡片小缩略图反复出现"。
+        guard let image else { return nil }
         updateSyncCache(for: window, image: image)
         Task { [cache] in await cache.set(image, for: windowID) }
         return image

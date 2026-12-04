@@ -380,12 +380,39 @@ class DockPreviewManager: ObservableObject {
         hidePreview()
     }
 
-    /// 程序坞预览的窗口排序规则：只按创建时间（CGWindowID 升序）。
+    /// 程序坞预览的窗口排序规则：按持久化的"首次见到时间"升序（最旧在前）。
     ///
-    /// 与切换面板的"最近使用优先"是两套独立规则。切换面板按最近使用排序，
-    /// 程序坞预览按创建顺序排列——点击某个窗口不会改变它下次出现的位置。
+    /// 此前按 CGWindowID 升序近似"创建顺序"，但 CGWindowID 会被系统回收复用
+    /// （实测 Finder 窗口的 ID 在 81947 与 40 之间漂移 90 秒后复原），顺序会自己变化。
+    /// 现按身份键（bundleID + 标题）读取 WindowOrderStore 的 firstSeen 排序：
+    /// - 与最近使用无关：点击窗口不会改变它下次出现的位置；
+    /// - 重启后顺序不变（firstSeen 持久化）；
+    /// - 无记录的窗口排在有记录的之后，彼此按 CGWindowID 升序（近似创建顺序）。
     static func sortForDockPreview(_ windows: [WindowModel]) -> [WindowModel] {
-        windows.sorted { $0.id < $1.id }
+        sortForDockPreview(windows, entries: WindowOrderStore.shared.load().entries)
+    }
+
+    /// 纯排序逻辑（注入记录，便于单元测试）。
+    static func sortForDockPreview(
+        _ windows: [WindowModel],
+        entries: [String: WindowOrderStore.Entry]
+    ) -> [WindowModel] {
+        windows.sorted { lhs, rhs in
+            let lhsFirstSeen = entries[WindowIdentity.key(for: lhs)]?.firstSeen
+            let rhsFirstSeen = entries[WindowIdentity.key(for: rhs)]?.firstSeen
+            switch (lhsFirstSeen, rhsFirstSeen) {
+            case let (l?, r?):
+                if l != r { return l < r }
+                // 同身份（同名窗口）共用记录，按 CGWindowID 稳定区分
+                return lhs.id < rhs.id
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            default:
+                return lhs.id < rhs.id
+            }
+        }
     }
 
     func selectItem(_ item: DockPreviewItem) {

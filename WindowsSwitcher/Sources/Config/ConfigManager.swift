@@ -5,6 +5,7 @@ import Combine
 extension Notification.Name {
     static let hotKeysDidChange = Notification.Name("hotKeysDidChange")
     static let appLanguageDidChange = Notification.Name("appLanguageDidChange")
+    static let statusBarIconStyleDidChange = Notification.Name("statusBarIconStyleDidChange")
 }
 
 class ConfigManager: ObservableObject {
@@ -24,6 +25,9 @@ class ConfigManager: ObservableObject {
             }
             if oldValue.appearance.language != config.appearance.language {
                 NotificationCenter.default.post(name: .appLanguageDidChange, object: nil)
+            }
+            if oldValue.appearance.statusBarIconStyle != config.appearance.statusBarIconStyle {
+                NotificationCenter.default.post(name: .statusBarIconStyleDidChange, object: nil)
             }
         }
     }

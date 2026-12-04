@@ -589,7 +589,8 @@ final class DockPreviewDesignTokensTests: XCTestCase {
         // 让"后创建"的窗口带上更新的最近使用时间
         let newerRecent = newer.withLastActiveTime(Date().addingTimeInterval(60))
 
-        let sorted = DockPreviewManager.sortForDockPreview([newerRecent, older])
+        // 无持久化记录时回退 CGWindowID 升序
+        let sorted = DockPreviewManager.sortForDockPreview([newerRecent, older], entries: [:])
 
         XCTAssertEqual(
             sorted.map(\.id),
@@ -606,11 +607,51 @@ final class DockPreviewDesignTokensTests: XCTestCase {
             makeWindow(id: 200, title: "B")
         ]
 
-        let first = DockPreviewManager.sortForDockPreview(windows).map(\.id)
-        let second = DockPreviewManager.sortForDockPreview(windows.reversed()).map(\.id)
+        let first = DockPreviewManager.sortForDockPreview(windows, entries: [:]).map(\.id)
+        let second = DockPreviewManager.sortForDockPreview(windows.reversed(), entries: [:]).map(\.id)
 
         XCTAssertEqual(first, [100, 200, 300])
         XCTAssertEqual(first, second, "排序结果不应受输入顺序影响")
+    }
+
+    /// CGWindowID 被系统回收复用不应改变顺序。
+    ///
+    /// 实测 Finder 窗口 "CameraSDK" 的 ID 在 81947 与回收的 40 之间漂移：
+    /// 旧排序（ID 升序）会让它瞬间跳到第一位。按持久化 firstSeen 排序后顺序稳定。
+    func testDockPreviewSortIgnoresRecycledWindowID() {
+        let recycled = makeWindow(id: 40, title: "CameraSDK")
+        let stable = makeWindow(id: 81947, title: "公司架构")
+        let old = Date(timeIntervalSince1970: 1_000)
+        let new = Date(timeIntervalSince1970: 2_000)
+        let entries: [String: WindowOrderStore.Entry] = [
+            WindowIdentity.key(bundleIdentifier: "com.safari", windowTitle: "公司架构"):
+                WindowOrderStore.Entry(rank: 1, lastSeen: new, lastActive: nil, firstSeen: old),
+            WindowIdentity.key(bundleIdentifier: "com.safari", windowTitle: "CameraSDK"):
+                WindowOrderStore.Entry(rank: 2, lastSeen: new, lastActive: nil, firstSeen: new)
+        ]
+
+        // 复用的 ID 40 远小于 81947，但 CameraSDK 的 firstSeen 更晚——它必须排在后面
+        XCTAssertEqual(
+            DockPreviewManager.sortForDockPreview([recycled, stable], entries: entries).map(\.id),
+            [81947, 40],
+            "ID 回收复用不应影响程序坞预览顺序"
+        )
+    }
+
+    /// 无记录的窗口排在有记录的窗口之后（视为最新创建）。
+    func testDockPreviewSortPlacesUnrecordedWindowsLast() {
+        let recorded = makeWindow(id: 900, title: "老窗口")
+        let unrecorded = makeWindow(id: 100, title: "新窗口")
+        let entries: [String: WindowOrderStore.Entry] = [
+            WindowIdentity.key(bundleIdentifier: "com.safari", windowTitle: "老窗口"):
+                WindowOrderStore.Entry(rank: 1, lastSeen: Date(), lastActive: nil, firstSeen: Date(timeIntervalSince1970: 500))
+        ]
+
+        XCTAssertEqual(
+            DockPreviewManager.sortForDockPreview([unrecorded, recorded], entries: entries).map(\.id),
+            [900, 100],
+            "无 firstSeen 记录的窗口应排在所有有记录的窗口之后"
+        )
     }
 
     // MARK: - 非标准窗口判定测试

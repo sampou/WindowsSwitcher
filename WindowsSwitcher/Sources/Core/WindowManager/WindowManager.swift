@@ -472,10 +472,14 @@ enum WindowOrderPersistence {
         var rank = base
         for window in orderedWindows {
             guard let key = keys[window.id] else { continue }
+            let previousEntry = previous[key]
             entries[key] = WindowOrderStore.Entry(
                 rank: rank,
                 lastSeen: now,
-                lastActive: window.lastActiveTime
+                lastActive: window.lastActiveTime,
+                // 首次见到时间只记录一次：旧记录沿用，旧版快照缺字段时用 lastSeen 回填，
+                // 全新窗口记为当前时间。程序坞预览按它排序，与名次（随使用变化）无关。
+                firstSeen: previousEntry?.firstSeen ?? previousEntry?.lastSeen ?? now
             )
             rank &-= 1
         }
@@ -859,6 +863,14 @@ class WindowManager: WindowManagerProtocol {
     private var windowCache: [CGWindowID: WindowModel] = [:]
     /// 是否至少完成过一次成功的系统窗口枚举；与“已有空快照”是不同状态。
     private var hasWindowSnapshotBaseline = false
+
+    /// 会话内新建窗口的创建时间：新窗口的标题常在创建后几秒才从占位标题就位为真实标题，
+    /// 在此窗口期内标题变化需要重新锚定 firstSeen（见 getAllWindows 的重置逻辑）。
+    private var youngWindowCreationDates: [CGWindowID: Date] = [:]
+
+    /// 新窗口身份锚定期：创建后这段时间内的标题变化视为"身份确立"，超时后的标题变化
+    /// （浏览器切标签等）不再重置 firstSeen。
+    static let youngWindowIdentitySettleWindow: TimeInterval = 30
     private var observers: [NSObjectProtocol] = []
 
     // 窗口列表缓存（避免频繁调用 CGWindowListCopyWindowInfo）
@@ -1088,6 +1100,33 @@ class WindowManager: WindowManagerProtocol {
         let currentWindowIDs = Set(windows.map(\.id))
         let staleWindowIDs = Set(windowCache.keys).subtracting(currentWindowIDs)
 
+        // 会话内新出现的窗口身份需要重置 firstSeen：
+        // - 新建窗口：不继承同名已关闭窗口记录的首次见到时间（否则重开同名文件会排到程序坞预览最前）；
+        // - 标题从空变为可知：身份键此时才真正确立，同样重置；
+        // - 新窗口（30 秒内）标题发生变化：创建瞬间的标题常是应用占位标题（如 Electron 的
+        //   "TRAE CN"），真实标题几秒后才就位——占位标题锚定了错误的键，标题就位时必须重新锚定，
+        //   否则新窗口仍会继承同名旧记录排到最前。老窗口的标题变化（浏览器切标签）不重置。
+        // 标题之间的正常变化（浏览器切标签）不重置——只在空→非空转变时触发。
+        var firstSeenResetKeys = Set<String>()
+        for event in windowEvents {
+            if case .windowCreated(let model) = event {
+                firstSeenResetKeys.insert(WindowIdentity.key(for: model))
+                youngWindowCreationDates[model.id] = now
+            }
+        }
+        for window in windows {
+            if let previous = windowCache[window.id] {
+                let becameKnown = previous.windowTitle.isEmpty && !window.windowTitle.isEmpty
+                let isYoung = youngWindowCreationDates[window.id].map {
+                    now.timeIntervalSince($0) < Self.youngWindowIdentitySettleWindow
+                } ?? false
+                let titleChanged = previous.windowTitle != window.windowTitle
+                if becameKnown || (titleChanged && isYoung) {
+                    firstSeenResetKeys.insert(WindowIdentity.key(for: window))
+                }
+            }
+        }
+
         for window in windows {
             windowCache[window.id] = window
             if window.id == pendingFocusedWindowID,
@@ -1098,13 +1137,24 @@ class WindowManager: WindowManagerProtocol {
             }
             // 不把 CGWindow 枚举顺序当作 MRU；其他新窗口等待真实焦点/激活事件记录活动。
         }
-        staleWindowIDs.forEach { windowCache.removeValue(forKey: $0) }
+        staleWindowIDs.forEach {
+            windowCache.removeValue(forKey: $0)
+            youngWindowCreationDates.removeValue(forKey: $0)
+        }
         // 远程桌面/虚拟显示短暂丢失窗口时，不删除活动序号；窗口重新出现仍沿用原有 MRU 元数据。
         hasWindowSnapshotBaseline = true
 
         let revision = activitySequence.revision
         let activitySequenceSnapshot = activitySequence.snapshot()
         stateLock.unlock()
+
+        // firstSeen 重置放在锁外：UserDefaults 读写不应持有 stateLock。
+        if !firstSeenResetKeys.isEmpty {
+            let resetTime = Date()
+            for key in firstSeenResetKeys {
+                WindowOrderStore.shared.resetFirstSeen(identityKey: key, at: resetTime)
+            }
+        }
 
         // 排序闭包不得持有 WindowManager.stateLock。
         let sortedWindows = WindowOrdering().sort(

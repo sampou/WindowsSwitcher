@@ -1775,6 +1775,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     }
 
     // MARK: - 菜单栏
+    private var statusBarIconStyleObserver: NSObjectProtocol?
+
     private func setupMenuBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem?.button {
@@ -1785,21 +1787,52 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             button.target = self
         }
+        // 状态栏图标风格（黑白色/彩色）变化时立即刷新
+        statusBarIconStyleObserver = NotificationCenter.default.addObserver(
+            forName: .statusBarIconStyleDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.statusItem?.button?.image = self?.loadStatusBarIcon()
+        }
     }
 
-    /// 加载状态栏图标
+    /// 加载状态栏图标：黑白/彩色两种风格使用同一应用图标，形状一致仅颜色不同。
     private func loadStatusBarIcon() -> NSImage? {
-        // 使用应用图标作为状态栏图标
         if let image = NSImage(named: "AppIcon") {
-            let resizedImage = NSImage(size: NSSize(width: 18, height: 18))
+            let size = NSSize(width: 18, height: 18)
+            let resizedImage = NSImage(size: size)
             resizedImage.lockFocus()
-            image.draw(in: NSRect(x: 0, y: 0, width: 18, height: 18))
+            image.draw(in: NSRect(origin: .zero, size: size))
             resizedImage.unlockFocus()
-            // 不设置为模板图像，保持原图标彩色样式
+            // 黑白色（默认）：应用图标去色版本
+            if configManager.config.appearance.statusBarIconStyle == .monochrome {
+                return grayscaleImage(resizedImage) ?? resizedImage
+            }
             return resizedImage
         }
-        // 降级到 SF Symbols
-        return NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: "Window Switcher")
+        // 降级到 SF Symbols（黑白模式用模板图像适配菜单栏明暗）
+        let symbol = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: "Window Switcher")
+        symbol?.isTemplate = configManager.config.appearance.statusBarIconStyle == .monochrome
+        return symbol
+    }
+
+    /// 将图像转换为灰度：保持形状与 alpha，仅去除色彩。
+    private func grayscaleImage(_ image: NSImage) -> NSImage? {
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let graySpace = CGColorSpace(name: CGColorSpace.genericGrayGamma2_2),
+              let context = CGContext(
+                  data: nil,
+                  width: cgImage.width,
+                  height: cgImage.height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: graySpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return nil }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
+        guard let gray = context.makeImage() else { return nil }
+        return NSImage(cgImage: gray, size: image.size)
     }
 
     @MainActor @objc private func statusBarButtonClicked(_ sender: NSStatusBarButton) {

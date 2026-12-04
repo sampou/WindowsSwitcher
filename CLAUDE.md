@@ -75,7 +75,9 @@ xcodebuild -project WindowsSwitcher.xcodeproj -scheme WindowsSwitcher -configura
 | Feature | Sorting | Direction |
 |---------|---------|------------|
 | Window Switcher (Option+Tab) | `lastActiveTime` | Descending (most recent first) |
-| Dock Preview | `windowID` (CGWindowID) | Ascending (oldest first) |
+| Dock Preview | `WindowOrderStore` firstSeen (bundleID+title identity, persisted) | Ascending (oldest first); unrecorded windows last, tie-break by CGWindowID |
+
+Note: Dock preview previously sorted by CGWindowID ascending, but the system recycles CGWindowIDs (observed: a Finder window's ID drifted between 81947 and recycled 40), causing order to change on its own.
 
 ### Background Preview Layout
 

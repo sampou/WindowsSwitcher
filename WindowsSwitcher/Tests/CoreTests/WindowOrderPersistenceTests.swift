@@ -307,6 +307,39 @@ final class WindowOrderPersistenceTests: XCTestCase {
         XCTAssertEqual(loaded.entries["com.test.a|A"]?.rank, 7, "更新激活时间不能动名次")
     }
 
+    /// 会话内新出现的窗口身份要重置 firstSeen：重开同名旧文件不能继承陈旧的首次见到时间，
+    /// 否则程序坞预览里新窗口会跳到最前面（2026-12-02 TRAE 复现）。
+    func testResetFirstSeenAnchorsStaleRecordToNow() {
+        let now = Date()
+        let staleFirstSeen = now.addingTimeInterval(-5 * 24 * 60 * 60)
+        WindowOrderStore.shared.save(WindowOrderStore.Snapshot(
+            entries: ["cn.test.trae|index.vue — BigModelProxy": WindowOrderStore.Entry(
+                rank: 1, lastSeen: staleFirstSeen, lastActive: nil, firstSeen: staleFirstSeen
+            )],
+            counter: 1
+        ))
+
+        WindowOrderStore.shared.resetFirstSeen(
+            identityKey: "cn.test.trae|index.vue — BigModelProxy",
+            at: now
+        )
+
+        let entry = WindowOrderStore.shared.load().entries["cn.test.trae|index.vue — BigModelProxy"]
+        XCTAssertEqual(entry?.firstSeen, now, "重开同名文件时 firstSeen 必须锚定为当前时间")
+        XCTAssertEqual(entry?.rank, 1, "重置 firstSeen 不能动名次（切换器顺序不受影响）")
+    }
+
+    /// resetFirstSeen 对没有记录的身份键会创建带当前 firstSeen 的记录。
+    func testResetFirstSeenCreatesEntryForUnknownIdentity() {
+        WindowOrderStore.shared.reset()
+        let now = Date()
+        WindowOrderStore.shared.resetFirstSeen(identityKey: "com.test.new|N", at: now)
+
+        let entry = WindowOrderStore.shared.load().entries["com.test.new|N"]
+        XCTAssertEqual(entry?.firstSeen, now, "新身份的记录应带当前 firstSeen")
+        XCTAssertEqual(entry?.lastSeen, now)
+    }
+
     func testLegacyActivityRecordsMigrateIntoSnapshotAndAreRemoved() {
         let now = Date()
         WindowOrderStore.shared.save(WindowOrderStore.Snapshot(

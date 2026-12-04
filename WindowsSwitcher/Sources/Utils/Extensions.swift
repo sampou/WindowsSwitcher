@@ -263,6 +263,10 @@ class WindowOrderStore {
         var lastSeen: Date
         /// 最后一次激活的时间（合并自旧版 WindowActivityStore，作为排序的次级回退）
         var lastActive: Date?
+        /// 首次见到该窗口的时间。
+        /// 旧版快照无此字段（解码为 nil），落盘时用 lastSeen 回填；
+        /// 程序坞预览按它排序，避免依赖会被系统回收复用的 CGWindowID。
+        var firstSeen: Date? = nil
     }
 
     /// 存储快照：记录 + 名次计数器
@@ -335,6 +339,31 @@ class WindowOrderStore {
     /// 读取某个身份键的最后激活时间
     func lastActiveTime(identityKey: String) -> Date? {
         load().entries[identityKey]?.lastActive
+    }
+
+    /// 重置某个身份键的首次见到时间（会话内新出现的窗口身份）。
+    ///
+    /// 身份键是 bundleID+标题：重开一个曾经打开过、后来关闭的同名文件时，
+    /// 会命中保留期内的旧记录并继承其 firstSeen，导致程序坞预览排序跳到最前。
+    /// 窗口在会话内首次创建（或标题从空变为可知）时调用，把 firstSeen 锚定为当前时间——
+    /// 新窗口从末尾开始排列，与用户预期一致。记录不存在时创建（rank 0 由下次落盘重编号）。
+    func resetFirstSeen(identityKey: String, at date: Date) {
+        var snapshot = load()
+        if var entry = snapshot.entries[identityKey] {
+            guard entry.firstSeen != date else { return }
+            entry.firstSeen = date
+            entry.lastSeen = date
+            snapshot.entries[identityKey] = entry
+            save(snapshot)
+            return
+        }
+        snapshot.entries[identityKey] = WindowOrderStore.Entry(
+            rank: 0,
+            lastSeen: date,
+            lastActive: nil,
+            firstSeen: date
+        )
+        save(snapshot)
     }
 
     /// 清空全部记录（测试与"重置设置"使用）
