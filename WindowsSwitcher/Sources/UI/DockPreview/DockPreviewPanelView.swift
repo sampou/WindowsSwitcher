@@ -261,6 +261,22 @@ class DockPreviewManager: ObservableObject {
                 "ID \(w.id) 缓存=\(previewImages[w.id] != nil) 最小化=\(w.isMinimized) 隐藏=\(w.isHidden) 在屏=\(w.isOnScreen)"
             }.joined(separator: "; "),
             result: "共\(windows.count)窗 命中\(previewImages.count)")
+        // 取证：卡片缩略图的 zoom 补偿依赖"截图像素宽高比 == 窗口 frame 宽高比"。
+        // 两者一旦不一致（frame 陈旧或截图不是当前窗口状态），内容就会显示成小图/裁切。
+        // 对照：像素比 vs frame 比 vs 画布比，偏差者即为小图窗口。
+        let cardPreviewSize = ConfigManager.shared.config.appearance.previewSize.dimensions
+        let canvasAspect = cardPreviewSize.width / cardPreviewSize.height
+        Logger.operation("Dock 缩略图宽高比对照",
+            detail: windows.compactMap { w -> String? in
+                guard let img = previewImages[w.id],
+                      let rep = img.representations.first else { return nil }
+                let pixelAspect = Double(rep.pixelsWide) / Double(max(rep.pixelsHigh, 1))
+                let frameAspect = Double(w.frame.width) / Double(max(w.frame.height, 1))
+                let zoom = max(canvasAspect / frameAspect, frameAspect / canvasAspect)
+                let deviation = abs(pixelAspect - frameAspect) / max(frameAspect, 0.001)
+                return "ID \(w.id) 像素=\(rep.pixelsWide)x\(rep.pixelsHigh) 像素比=\(String(format: "%.3f", pixelAspect)) frame=\(Int(w.frame.width))x\(Int(w.frame.height)) frame比=\(String(format: "%.3f", frameAspect)) zoom=\(String(format: "%.2f", zoom)) 偏差=\(String(format: "%.1f%%", deviation * 100))"
+            }.joined(separator: "; "),
+            result: "画布比=\(String(format: "%.3f", canvasAspect))")
         // 取证：顺序 = CGWindowID 升序；同一应用两次悬停的"标题(ID)"序列若发生轮转，
         // 说明窗口被应用内部重建导致 ID 变化
         Logger.operation("Dock 预览窗口序列",
@@ -390,35 +406,47 @@ class DockPreviewManager: ObservableObject {
     /// - 无记录的窗口排在有记录的之后，彼此按 CGWindowID 升序（近似创建顺序）。
     static func sortForDockPreview(_ windows: [WindowModel]) -> [WindowModel] {
         let entries = WindowOrderStore.shared.load().entries
+        // 位置跟随窗口：会话内粘性 firstSeen 优先于标题键记录。
+        // 标题键记录在窗口标题变化时会"复活"旧记录（TRAE 切文件、浏览器导航），
+        // 导致同一窗口在悬停之间跳位；粘性值以窗口 ID 为锚，标题变化不影响位置。
+        let sessionFirstSeens = WindowManager.shared.dockSessionFirstSeenSnapshot()
         // #region debug-point dock-sort-evidence
         // 取证：排序时每个窗口实际读到的 firstSeen——定位"新窗口未排到最后"的决定性证据
         Logger.operation(
             "Dock 排序依据",
             detail: windows.map { w in
                 let key = WindowIdentity.key(for: w)
-                let firstSeen = entries[key]?.firstSeen.map {
+                let sticky = sessionFirstSeens[w.id]
+                let stored = entries[key]?.firstSeen
+                let source = sticky != nil ? "粘性" : (stored != nil ? "标题键" : "无记录")
+                let firstSeen = (sticky ?? stored).map {
                     DateFormatter.localizedString(from: $0, dateStyle: .short, timeStyle: .medium)
                 } ?? "无记录"
-                return "\(w.windowTitle)(ID \(w.id)) key=\(key) firstSeen=\(firstSeen)"
+                return "\(w.windowTitle)(ID \(w.id)) key=\(key) firstSeen=\(firstSeen) 来源=\(source)"
             }.joined(separator: " | "),
             result: "共\(windows.count)窗"
         )
         // #endregion
-        return sortForDockPreview(windows, entries: entries)
+        return sortForDockPreview(windows, entries: entries, sessionFirstSeens: sessionFirstSeens)
     }
 
     /// 纯排序逻辑（注入记录，便于单元测试）。
+    ///
+    /// 每个窗口的生效 firstSeen：会话粘性值优先，其次标题键记录；
+    /// 两者皆无视为新窗口，排在所有有记录的窗口之后。
     static func sortForDockPreview(
         _ windows: [WindowModel],
-        entries: [String: WindowOrderStore.Entry]
+        entries: [String: WindowOrderStore.Entry],
+        sessionFirstSeens: [CGWindowID: Date] = [:]
     ) -> [WindowModel] {
-        windows.sorted { lhs, rhs in
-            let lhsFirstSeen = entries[WindowIdentity.key(for: lhs)]?.firstSeen
-            let rhsFirstSeen = entries[WindowIdentity.key(for: rhs)]?.firstSeen
-            switch (lhsFirstSeen, rhsFirstSeen) {
+        func effectiveFirstSeen(_ window: WindowModel) -> Date? {
+            sessionFirstSeens[window.id] ?? entries[WindowIdentity.key(for: window)]?.firstSeen
+        }
+        return windows.sorted { lhs, rhs in
+            switch (effectiveFirstSeen(lhs), effectiveFirstSeen(rhs)) {
             case let (l?, r?):
                 if l != r { return l < r }
-                // 同身份（同名窗口）共用记录，按 CGWindowID 稳定区分
+                // 同一窗口（同名窗口并列）按 CGWindowID 稳定区分
                 return lhs.id < rhs.id
             case (_?, nil):
                 return true
