@@ -201,12 +201,13 @@ struct UpdateConfig: Codable, Equatable {
     var silentInstallEnabled: Bool = false     // 是否启用静默安装
     var checkInterval: Double = 86400          // 检查间隔（秒），默认 24 小时
     var apiURL: String = "https://api.github.com/repos/sampou/WindowsSwitcher/releases/latest"  // 版本检查 API 地址
+    var giteeApiURL: String = "https://gitee.com/api/v5/repos/sampou/WindowsSwitcher/releases/latest"  // 备用版本检查 API（GitHub 限流或失败时回退）
     var releasesPageURL: String = "https://github.com/sampou/WindowsSwitcher/releases"  // 发布页面地址
     var githubToken: String = ""               // GitHub Token（可选，用于提高 API 限制）
 
     private enum CodingKeys: String, CodingKey {
         case autoCheckEnabled, autoDownloadEnabled, silentInstallEnabled
-        case checkInterval, apiURL, releasesPageURL, githubToken
+        case checkInterval, apiURL, giteeApiURL, releasesPageURL, githubToken
     }
 }
 
@@ -220,6 +221,8 @@ extension UpdateConfig {
         checkInterval = try container.decodeIfPresent(Double.self, forKey: .checkInterval) ?? 86400
         apiURL = try container.decodeIfPresent(String.self, forKey: .apiURL)
             ?? "https://api.github.com/repos/sampou/WindowsSwitcher/releases/latest"
+        giteeApiURL = try container.decodeIfPresent(String.self, forKey: .giteeApiURL)
+            ?? "https://gitee.com/api/v5/repos/sampou/WindowsSwitcher/releases/latest"
         releasesPageURL = try container.decodeIfPresent(String.self, forKey: .releasesPageURL)
             ?? "https://github.com/sampou/WindowsSwitcher/releases"
         githubToken = try container.decodeIfPresent(String.self, forKey: .githubToken) ?? ""
