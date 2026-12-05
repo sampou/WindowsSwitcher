@@ -176,21 +176,31 @@ class UpdateNotificationWindowController: NSWindowController, NSWindowDelegate {
 
     private func closeWindow() {
         close()
+        // close() 已触发 windowWillClose 并消费回调；此处仅在窗口未真正关闭时兜底
         onDismissHandler?()
     }
 
     private func showDownloadWindow() {
+        // 先摘除 onDismissHandler 再关闭自身：
+        // 1. 打破"close → windowWillClose → 外部闭包再次 close → 递归 → 栈溢出崩溃"的循环
+        //    （此前点击"立即下载"后应用必崩，见 .ips 崩溃报告中的递归堆栈）
+        // 2. 避免外部闭包立即把本控制器置 nil，导致 downloadWindowController 随之释放、
+        //    下载窗口刚打开就被关闭
+        let outerHandler = onDismissHandler
+        onDismissHandler = nil
         close()
 
         downloadWindowController = UpdateDownloadWindowController { [weak self] in
-            self?.downloadWindowController?.close()
             self?.downloadWindowController = nil
-            self?.onDismissHandler?()
+            outerHandler?()
         }
         downloadWindowController?.show()
     }
 
     func windowWillClose(_ notification: Notification) {
-        onDismissHandler?()
+        // 只消费一次：递归触发 windowWillClose 时回调已为 nil，直接返回
+        let handler = onDismissHandler
+        onDismissHandler = nil
+        handler?()
     }
 }

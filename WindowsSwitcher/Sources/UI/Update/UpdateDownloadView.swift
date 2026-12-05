@@ -804,6 +804,7 @@ class UpdateDownloadWindowController: NSWindowController, NSWindowDelegate {
             UpdateDownloadManager.shared.pauseDownload()
         }
         window?.close()
+        // close() 已触发 windowWillClose 并消费回调；此处仅在窗口未真正关闭时兜底
         onDismissHandler?()
     }
 
@@ -811,7 +812,10 @@ class UpdateDownloadWindowController: NSWindowController, NSWindowDelegate {
         if UpdateDownloadManager.shared.isDownloading {
             UpdateDownloadManager.shared.pauseDownload()
         }
-        onDismissHandler?()
+        // 只消费一次：递归触发 windowWillClose 时回调已为 nil，直接返回
+        let handler = onDismissHandler
+        onDismissHandler = nil
+        handler?()
     }
 }
 
@@ -1312,10 +1316,14 @@ class InstallProgressWindowController: NSWindowController, NSWindowDelegate {
 
     private func closeWindow() {
         window?.close()
+        // close() 已触发 windowWillClose 并消费回调；此处仅在窗口未真正关闭时兜底
         onDismissHandler?()
     }
 
     func windowWillClose(_ notification: Notification) {
-        onDismissHandler?()
+        // 只消费一次：递归触发 windowWillClose 时回调已为 nil，直接返回
+        let handler = onDismissHandler
+        onDismissHandler = nil
+        handler?()
     }
 }
