@@ -1223,8 +1223,8 @@ class WindowManager: WindowManagerProtocol {
         let snapshot = WindowOrderStore.shared.load()
         guard !snapshot.entries.isEmpty else { return }
 
-        let axTitles = WindowIdentity.axTitles(for: windows)
-        let keys = WindowIdentity.keys(for: windows, axTitles: axTitles)
+        // 与持久化写入方保持一致的 CG 标题键（AX 标题键会导致 Chrome 等应用的记录查不到）
+        let keys = Dictionary(uniqueKeysWithValues: windows.map { ($0.id, WindowIdentity.key(for: $0)) })
         let ranks = WindowOrderPersistence.restoreRanks(
             for: windows,
             keys: keys,
@@ -1302,30 +1302,34 @@ class WindowManager: WindowManagerProtocol {
     /// 重新打开该窗口时可以回到原来的位置。
     private func persistWindowOrder(_ orderedWindows: [WindowModel]) {
         let store = WindowOrderStore.shared
-        let snapshot = store.load()
         // 用当前活动序号重新排序：快照可能是恢复名次之前捕获的，
         // 直接落盘会把尚未恢复的顺序写回去。
         let currentSequence = activitySequence.snapshot()
         let ordered = WindowOrdering().sort(orderedWindows, by: .recent, activitySequence: currentSequence)
-        let axTitles = WindowIdentity.axTitles(for: ordered)
-        let keys = WindowIdentity.keys(for: ordered, axTitles: axTitles)
+        // 身份键必须与读取方（程序坞排序、lastActiveTime 查询）一致，统一用 CG 标题键。
+        // 此前持久化偏好 AX 标题，而 Chrome 等应用的 AX 标题带" - Google Chrome"后缀，
+        // 记录落在排序查不到的键上，窗口被误判为"无记录"排到最后。
+        let keys = Dictionary(uniqueKeysWithValues: ordered.map { ($0.id, WindowIdentity.key(for: $0)) })
 
         let now = Date()
         let cutoff = now.addingTimeInterval(-WindowOrderStore.retentionInterval)
-        let base = WindowOrderPersistence.nextRankBase(
-            counter: snapshot.counter,
-            windowCount: ordered.count
-        )
-        let entries = WindowOrderPersistence.mergedEntries(
-            orderedWindows: ordered,
-            keys: keys,
-            previous: snapshot.entries,
-            base: base,
-            now: now,
-            cutoff: cutoff
-        )
-
-        store.save(WindowOrderStore.Snapshot(entries: entries, counter: base))
+        // 原子更新：读-改-写必须在锁内完成。否则与 firstSeen 重置并发时，
+        // 用旧快照计算的 entries 保存后会覆盖掉刚发生的重置（新窗口重新排到最前）。
+        store.update { snapshot in
+            let base = WindowOrderPersistence.nextRankBase(
+                counter: snapshot.counter,
+                windowCount: ordered.count
+            )
+            snapshot.entries = WindowOrderPersistence.mergedEntries(
+                orderedWindows: ordered,
+                keys: keys,
+                previous: snapshot.entries,
+                base: base,
+                now: now,
+                cutoff: cutoff
+            )
+            snapshot.counter = base
+        }
     }
 
     /// 会话中途出现的窗口若在存储里有旧名次，按旧名次补种。
@@ -1357,8 +1361,8 @@ class WindowManager: WindowManagerProtocol {
         let snapshot = WindowOrderStore.shared.load()
         guard !snapshot.entries.isEmpty else { return }
 
-        let axTitles = WindowIdentity.axTitles(for: candidates)
-        let keys = WindowIdentity.keys(for: candidates, axTitles: axTitles)
+        // 与持久化写入方一致的 CG 标题键
+        let keys = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, WindowIdentity.key(for: $0)) })
         var seeded = false
         for window in candidates {
             guard let key = keys[window.id], let entry = snapshot.entries[key] else { continue }

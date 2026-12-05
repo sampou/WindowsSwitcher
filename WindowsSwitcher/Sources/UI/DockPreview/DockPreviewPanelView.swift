@@ -389,7 +389,22 @@ class DockPreviewManager: ObservableObject {
     /// - 重启后顺序不变（firstSeen 持久化）；
     /// - 无记录的窗口排在有记录的之后，彼此按 CGWindowID 升序（近似创建顺序）。
     static func sortForDockPreview(_ windows: [WindowModel]) -> [WindowModel] {
-        sortForDockPreview(windows, entries: WindowOrderStore.shared.load().entries)
+        let entries = WindowOrderStore.shared.load().entries
+        // #region debug-point dock-sort-evidence
+        // 取证：排序时每个窗口实际读到的 firstSeen——定位"新窗口未排到最后"的决定性证据
+        Logger.operation(
+            "Dock 排序依据",
+            detail: windows.map { w in
+                let key = WindowIdentity.key(for: w)
+                let firstSeen = entries[key]?.firstSeen.map {
+                    DateFormatter.localizedString(from: $0, dateStyle: .short, timeStyle: .medium)
+                } ?? "无记录"
+                return "\(w.windowTitle)(ID \(w.id)) key=\(key) firstSeen=\(firstSeen)"
+            }.joined(separator: " | "),
+            result: "共\(windows.count)窗"
+        )
+        // #endregion
+        return sortForDockPreview(windows, entries: entries)
     }
 
     /// 纯排序逻辑（注入记录，便于单元测试）。

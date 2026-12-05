@@ -324,6 +324,30 @@ class WindowOrderStore {
         return snapshot
     }
 
+    /// 原子更新快照：mutation 在锁内对最新快照执行，写回也在锁内完成。
+    ///
+    /// "load → 计算 → save" 三步分离时，两个写者（如 firstSeen 重置与窗口顺序持久化）
+    /// 会互相覆盖：持久化用旧快照计算的 entries 保存后，会把期间发生的重置回滚掉。
+    /// 需要读-改-写语义的调用方必须走本方法。
+    func update(_ mutation: (inout Snapshot) -> Void) {
+        lock.lock()
+        if cached == nil {
+            if let data = userDefaults.data(forKey: storageKey),
+               let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) {
+                cached = snapshot
+            } else {
+                cached = .empty
+            }
+        }
+        var snapshot = cached!
+        mutation(&snapshot)
+        cached = snapshot
+        lock.unlock()
+
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        userDefaults.set(data, forKey: storageKey)
+    }
+
     /// 原子写入快照（单键写入，UserDefaults 保证整体替换）
     func save(_ snapshot: Snapshot) {
         lock.lock()
@@ -336,11 +360,14 @@ class WindowOrderStore {
     /// 清理超过保留期的记录，返回清理数量
     @discardableResult
     func prune(olderThan cutoff: Date) -> Int {
-        let snapshot = load()
-        let kept = snapshot.entries.filter { $0.value.lastSeen >= cutoff }
-        guard kept.count != snapshot.entries.count else { return 0 }
-        save(Snapshot(entries: kept, counter: snapshot.counter))
-        return snapshot.entries.count - kept.count
+        var removedCount = 0
+        update { snapshot in
+            let kept = snapshot.entries.filter { $0.value.lastSeen >= cutoff }
+            removedCount = snapshot.entries.count - kept.count
+            guard removedCount > 0 else { return }
+            snapshot.entries = kept
+        }
+        return removedCount
     }
 
     /// 更新某个身份键的最后激活时间（只更新已存在的记录，不创建）。
@@ -348,12 +375,11 @@ class WindowOrderStore {
     /// 激活事件即时写入，保证重启后 lastActiveTime 回退值尽量新鲜；
     /// 新窗口的名次记录由 persistWindowOrder 落盘时创建，此处不抢这个职责。
     func updateLastActiveTime(identityKey: String, time: Date) {
-        let snapshot = load()
-        guard var entry = snapshot.entries[identityKey] else { return }
-        entry.lastActive = time
-        var entries = snapshot.entries
-        entries[identityKey] = entry
-        save(Snapshot(entries: entries, counter: snapshot.counter))
+        update { snapshot in
+            guard var entry = snapshot.entries[identityKey] else { return }
+            entry.lastActive = time
+            snapshot.entries[identityKey] = entry
+        }
     }
 
     /// 读取某个身份键的最后激活时间
@@ -368,22 +394,32 @@ class WindowOrderStore {
     /// 窗口在会话内首次创建（或标题从空变为可知）时调用，把 firstSeen 锚定为当前时间——
     /// 新窗口从末尾开始排列，与用户预期一致。记录不存在时创建（rank 0 由下次落盘重编号）。
     func resetFirstSeen(identityKey: String, at date: Date) {
-        var snapshot = load()
-        if var entry = snapshot.entries[identityKey] {
-            guard entry.firstSeen != date else { return }
-            entry.firstSeen = date
-            entry.lastSeen = date
-            snapshot.entries[identityKey] = entry
-            save(snapshot)
-            return
+        var hadRecord = false
+        var oldFirstSeen: Date?
+        update { snapshot in
+            if var entry = snapshot.entries[identityKey] {
+                hadRecord = true
+                oldFirstSeen = entry.firstSeen
+                guard entry.firstSeen != date else { return }
+                entry.firstSeen = date
+                entry.lastSeen = date
+                snapshot.entries[identityKey] = entry
+                return
+            }
+            snapshot.entries[identityKey] = WindowOrderStore.Entry(
+                rank: 0,
+                lastSeen: date,
+                lastActive: nil,
+                firstSeen: date
+            )
         }
-        snapshot.entries[identityKey] = WindowOrderStore.Entry(
-            rank: 0,
-            lastSeen: date,
-            lastActive: nil,
-            firstSeen: date
+        // #region debug-point dock-sort-evidence
+        Logger.operation(
+            "firstSeen重置",
+            detail: "key=\(identityKey) 已有记录=\(hadRecord) 旧firstSeen=\(oldFirstSeen.map { DateFormatter.localizedString(from: $0, dateStyle: .short, timeStyle: .medium) } ?? "无")",
+            result: "锚定为 \(DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .medium))"
         )
-        save(snapshot)
+        // #endregion
     }
 
     /// 清空全部记录（测试与"重置设置"使用）

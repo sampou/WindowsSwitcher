@@ -340,6 +340,35 @@ final class WindowOrderPersistenceTests: XCTestCase {
         XCTAssertEqual(entry?.lastSeen, now)
     }
 
+    /// update 与 resetFirstseen 串行化：原子更新必须看到此前所有写入（含重置），
+    /// 否则持久化用旧快照保存会把重置回滚掉（新窗口重新排到最前，2026-12-05 Chrome 复现）。
+    func testUpdateObservesPriorResetWithoutOverwrite() {
+        let stale = Date(timeIntervalSince1970: 1_000)
+        let resetTime = Date()
+        WindowOrderStore.shared.save(WindowOrderStore.Snapshot(
+            entries: ["com.test.chrome|新标签页": WindowOrderStore.Entry(
+                rank: 1, lastSeen: stale, lastActive: nil, firstSeen: stale
+            )],
+            counter: 1
+        ))
+
+        WindowOrderStore.shared.resetFirstSeen(identityKey: "com.test.chrome|新标签页", at: resetTime)
+
+        // 模拟持久化的原子更新：基于最新快照计算并整体替换 entries，重置必须被保留
+        var observedFirstSeen: Date?
+        WindowOrderStore.shared.update { snapshot in
+            observedFirstSeen = snapshot.entries["com.test.chrome|新标签页"]?.firstSeen
+            snapshot.entries["com.test.chrome|新标签页"]?.lastSeen = resetTime
+        }
+
+        XCTAssertEqual(observedFirstSeen, resetTime, "原子更新必须看到此前发生的 firstSeen 重置")
+        XCTAssertEqual(
+            WindowOrderStore.shared.load().entries["com.test.chrome|新标签页"]?.firstSeen,
+            resetTime,
+            "持久化整体替换 entries 后重置不能被旧快照回滚"
+        )
+    }
+
     func testLegacyActivityRecordsMigrateIntoSnapshotAndAreRemoved() {
         let now = Date()
         WindowOrderStore.shared.save(WindowOrderStore.Snapshot(
