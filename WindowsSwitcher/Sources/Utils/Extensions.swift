@@ -35,6 +35,26 @@ extension String {
     }
 }
 
+// MARK: - CGRect 布局几何辅助（原分散在 WindowLayout 三个文件中的重复实现）
+extension CGRect {
+    /// 有效的窗口布局框：坐标与尺寸有限、且宽高为正
+    var isFiniteLayoutFrame: Bool {
+        minX.isFinite && minY.isFinite && width.isFinite && height.isFinite && width > 0 && height > 0
+    }
+
+    /// 位置与尺寸均在容差内近似相等
+    func isApproximatelyEqual(to other: CGRect, tolerance: CGFloat) -> Bool {
+        hasApproximatelyEqualPosition(to: other, tolerance: tolerance)
+            && abs(width - other.width) <= tolerance
+            && abs(height - other.height) <= tolerance
+    }
+
+    /// 仅位置（minX/minY）在容差内近似相等
+    func hasApproximatelyEqualPosition(to other: CGRect, tolerance: CGFloat) -> Bool {
+        abs(minX - other.minX) <= tolerance && abs(minY - other.minY) <= tolerance
+    }
+}
+
 // MARK: - Notification names
 extension Notification.Name {
     static let switchHotKeyPressed = Notification.Name("com.windowsswitcher.switchHotKey")

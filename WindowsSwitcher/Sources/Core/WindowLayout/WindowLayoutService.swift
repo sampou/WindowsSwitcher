@@ -110,7 +110,7 @@ final class WindowLayoutService: WindowLayoutServicing {
             )
         }
 
-        guard target.frame.isValidWindowLayoutFrame else {
+        guard target.frame.isFiniteLayoutFrame else {
             return finish(
                 command,
                 windowID: window.id,
@@ -182,18 +182,5 @@ private extension WindowLayoutResult {
         case .skipped(let failure):
             return "skipped, failure=\(failure)"
         }
-    }
-}
-
-private extension CGRect {
-    var isValidWindowLayoutFrame: Bool {
-        minX.isFinite && minY.isFinite && width.isFinite && height.isFinite && width > 0 && height > 0
-    }
-
-    func isApproximatelyEqual(to other: CGRect, tolerance: CGFloat) -> Bool {
-        abs(minX - other.minX) <= tolerance
-            && abs(minY - other.minY) <= tolerance
-            && abs(width - other.width) <= tolerance
-            && abs(height - other.height) <= tolerance
     }
 }
