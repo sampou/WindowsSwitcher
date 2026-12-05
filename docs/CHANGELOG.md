@@ -30,6 +30,20 @@
 - 手动更新检查始终可用，进行中禁用重复请求，支持失败后重试，并在无更新时明确显示结果。
 - 修正屏幕预览缓存和更新联网说明，并补齐中英文本地化。
 
+---
+
+## v0.0.259
+**发布日期**: 2026-12-05
+
+### 构建与发布
+
+- 修复本地打包签名失败问题：entitlements 文件被 Git 以 CRLF 换行检出，codesign 的 AMFI 解析器无法处理 CR 字符，报 `AMFIUnserializeXML: syntax error near line 1`，导致签名环节中断、打包失败。
+- entitlements 文件统一为 LF 行结尾，权限内容保持不变（`com.apple.security.automation.apple-events=true`、`com.apple.security.app-sandbox=false`）。
+- `.gitattributes` 新增 `*.entitlements text eol=lf` 规则，防止重新检出时换行符再次被改写导致问题复发。
+- 打包脚本暂停发布后自动安装到 `/Applications` 的步骤，本地打包仅产出并校验 DMG/ZIP，不再自动替换已安装的应用。
+
+---
+
 ## v0.0.187
 **发布日期**: 2026-09-06
 
