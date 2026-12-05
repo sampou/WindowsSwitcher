@@ -654,6 +654,56 @@ final class DockPreviewDesignTokensTests: XCTestCase {
         )
     }
 
+    /// 标题键记录过期时，会话粘性 firstSeen 必须优先。
+    ///
+    /// 实证：TRAE 窗口（ID 670）切文件后换标题键，命中 30 天保留期内的旧记录
+    /// （firstSeen=11/26），从第 3 位"复活"跳到第 1 位。粘性值以窗口 ID 为锚，
+    /// 标题键的旧记录不应生效。
+    func testDockPreviewSortStickyFirstSeenOverridesStaleTitleKeyRecord() {
+        let renamed = makeWindow(id: 670, title: "debug-xxx.md — 文档")
+        let other = makeWindow(id: 115, title: "Agent")
+        let old = Date(timeIntervalSince1970: 1_000)
+        let current = Date(timeIntervalSince1970: 2_000)
+        let entries: [String: WindowOrderStore.Entry] = [
+            WindowIdentity.key(bundleIdentifier: "com.safari", windowTitle: "debug-xxx.md — 文档"):
+                WindowOrderStore.Entry(rank: 1, lastSeen: old, lastActive: nil, firstSeen: old),
+            WindowIdentity.key(bundleIdentifier: "com.safari", windowTitle: "Agent"):
+                WindowOrderStore.Entry(rank: 2, lastSeen: current, lastActive: nil, firstSeen: current)
+        ]
+        let sticky: [CGWindowID: Date] = [670: current]
+
+        XCTAssertEqual(
+            DockPreviewManager.sortForDockPreview(
+                [renamed, other], entries: entries, sessionFirstSeens: sticky
+            ).map(\.id),
+            [115, 670],
+            "粘性 firstSeen（当前时间）应覆盖标题键的旧记录（很早以前），窗口排在 Agent 之后"
+        )
+    }
+
+    /// 窗口标题变化不应改变它的位置：粘性值以窗口 ID 为锚，与当前标题无关。
+    func testDockPreviewSortKeepsStickyPositionWhenTitleChanges() {
+        let renamed = makeWindow(id: 670, title: "新文件名 — 文档")
+        let earlier = makeWindow(id: 115, title: "Agent")
+        let later = makeWindow(id: 116, title: "CameraSDK")
+        let sticky: [CGWindowID: Date] = [
+            670: Date(timeIntervalSince1970: 2_000),
+            115: Date(timeIntervalSince1970: 1_000),
+            116: Date(timeIntervalSince1970: 3_000)
+        ]
+
+        // 新标题键没有任何记录，也没有全局 entries；位置完全由粘性值决定
+        let sorted = DockPreviewManager.sortForDockPreview(
+            [renamed, earlier, later], entries: [:], sessionFirstSeens: sticky
+        )
+
+        XCTAssertEqual(
+            sorted.map(\.id),
+            [115, 670, 116],
+            "标题变化的窗口应保持原位置（115 < 670 < 116）"
+        )
+    }
+
     // MARK: - 非标准窗口判定测试
 
     /// 应用名含 "dock" 的普通应用不应被当成系统程序坞。

@@ -930,6 +930,24 @@ class WindowManager: WindowManagerProtocol {
     /// 已经检查过持久化名次的窗口 ID（会话中途出现的窗口只检查一次）
     private var checkedLateSeedWindowIDs: Set<CGWindowID> = []
 
+    /// 程序坞预览的会话内粘性 firstSeen：位置跟随窗口而非标题。
+    ///
+    /// 标题键（bundleID+标题）记录在窗口标题变化时会"复活"旧记录——
+    /// TRAE 切换文件、浏览器导航都会让窗口换键，命中 30 天保留期内的旧记录后跳位。
+    /// 粘性值以窗口 ID 为锚：persistWindowOrder 播种（已有粘性值不动），
+    /// 程序坞排序优先读取。窗口从枚举中消失即移除，避免 CGWindowID 复用时继承。
+    private var dockSessionFirstSeens: [CGWindowID: Date] = [:]
+
+    /// 粘性 firstSeen 的独立锁：写入在持久化队列，读取在主线程（程序坞悬停排序）。
+    private let dockSessionFirstSeenLock = NSLock()
+
+    /// 程序坞排序读取的粘性 firstSeen 快照。
+    func dockSessionFirstSeenSnapshot() -> [CGWindowID: Date] {
+        dockSessionFirstSeenLock.lock()
+        defer { dockSessionFirstSeenLock.unlock() }
+        return dockSessionFirstSeens
+    }
+
     /// 顺序持久化队列：AX 查询与写盘都在这里执行，不阻塞主线程
     private let orderPersistenceQueue = DispatchQueue(
         label: "com.windowsswitcher.window-order",
@@ -1315,6 +1333,7 @@ class WindowManager: WindowManagerProtocol {
         let cutoff = now.addingTimeInterval(-WindowOrderStore.retentionInterval)
         // 原子更新：读-改-写必须在锁内完成。否则与 firstSeen 重置并发时，
         // 用旧快照计算的 entries 保存后会覆盖掉刚发生的重置（新窗口重新排到最前）。
+        var mergedEntries: [String: WindowOrderStore.Entry] = [:]
         store.update { snapshot in
             let base = WindowOrderPersistence.nextRankBase(
                 counter: snapshot.counter,
@@ -1329,7 +1348,30 @@ class WindowManager: WindowManagerProtocol {
                 cutoff: cutoff
             )
             snapshot.counter = base
+            mergedEntries = snapshot.entries
         }
+        seedDockSessionFirstSeens(ordered: ordered, keys: keys, entries: mergedEntries)
+    }
+
+    /// 播种程序坞排序的粘性 firstSeen。
+    ///
+    /// 已有粘性值的窗口保持不变（位置跟随窗口）；
+    /// 新窗口取本次刚写入的标题键记录值（新窗口的记录 firstSeen = now，排最后）。
+    /// 同时清理已从枚举中消失的窗口，避免 CGWindowID 复用时继承旧位置。
+    private func seedDockSessionFirstSeens(
+        ordered: [WindowModel],
+        keys: [CGWindowID: String],
+        entries: [String: WindowOrderStore.Entry]
+    ) {
+        let currentIDs = Set(ordered.map(\.id))
+        dockSessionFirstSeenLock.lock()
+        dockSessionFirstSeens = dockSessionFirstSeens.filter { currentIDs.contains($0.key) }
+        for window in ordered where dockSessionFirstSeens[window.id] == nil {
+            if let firstSeen = keys[window.id].flatMap({ entries[$0]?.firstSeen }) {
+                dockSessionFirstSeens[window.id] = firstSeen
+            }
+        }
+        dockSessionFirstSeenLock.unlock()
     }
 
     /// 会话中途出现的窗口若在存储里有旧名次，按旧名次补种。
