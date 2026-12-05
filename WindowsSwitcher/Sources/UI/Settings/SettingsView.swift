@@ -365,6 +365,18 @@ struct GeneralSettingsView: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                 }
+
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                    Text(L10n.text("状态栏图标"))
+                        .font(FontSystem.bodyMedium)
+
+                    Picker("", selection: $config.config.appearance.statusBarIconStyle) {
+                        Text(L10n.text("黑白色")).tag(StatusBarIconStyle.monochrome)
+                        Text(L10n.text("彩色")).tag(StatusBarIconStyle.colorful)
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 180, alignment: .leading)
+                }
             }
 
             Spacer()

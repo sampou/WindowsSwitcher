@@ -92,6 +92,9 @@
 "浅色" = "Light";
 "深色" = "Dark";
 "跟随系统" = "System";
+"状态栏图标" = "Menu Bar Icon";
+"黑白色" = "Monochrome";
+"彩色" = "Colorful";
 "在切换器中显示已最小化或隐藏的窗口" = "Include minimized and hidden windows in the switcher";
 "打开切换器时自动选中第二近使用的窗口" = "Select the second-most-recent window when opening the switcher";
 "切换窗口时在背景显示目标窗口的大预览" = "Show a large target-window preview in the background";

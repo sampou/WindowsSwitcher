@@ -589,7 +589,8 @@ final class DockPreviewDesignTokensTests: XCTestCase {
         // 让"后创建"的窗口带上更新的最近使用时间
         let newerRecent = newer.withLastActiveTime(Date().addingTimeInterval(60))
 
-        let sorted = DockPreviewManager.sortForDockPreview([newerRecent, older])
+        // 无持久化记录时回退 CGWindowID 升序
+        let sorted = DockPreviewManager.sortForDockPreview([newerRecent, older], entries: [:])
 
         XCTAssertEqual(
             sorted.map(\.id),
@@ -606,11 +607,51 @@ final class DockPreviewDesignTokensTests: XCTestCase {
             makeWindow(id: 200, title: "B")
         ]
 
-        let first = DockPreviewManager.sortForDockPreview(windows).map(\.id)
-        let second = DockPreviewManager.sortForDockPreview(windows.reversed()).map(\.id)
+        let first = DockPreviewManager.sortForDockPreview(windows, entries: [:]).map(\.id)
+        let second = DockPreviewManager.sortForDockPreview(windows.reversed(), entries: [:]).map(\.id)
 
         XCTAssertEqual(first, [100, 200, 300])
         XCTAssertEqual(first, second, "排序结果不应受输入顺序影响")
+    }
+
+    /// CGWindowID 被系统回收复用不应改变顺序。
+    ///
+    /// 实测 Finder 窗口 "CameraSDK" 的 ID 在 81947 与回收的 40 之间漂移：
+    /// 旧排序（ID 升序）会让它瞬间跳到第一位。按持久化 firstSeen 排序后顺序稳定。
+    func testDockPreviewSortIgnoresRecycledWindowID() {
+        let recycled = makeWindow(id: 40, title: "CameraSDK")
+        let stable = makeWindow(id: 81947, title: "公司架构")
+        let old = Date(timeIntervalSince1970: 1_000)
+        let new = Date(timeIntervalSince1970: 2_000)
+        let entries: [String: WindowOrderStore.Entry] = [
+            WindowIdentity.key(bundleIdentifier: "com.safari", windowTitle: "公司架构"):
+                WindowOrderStore.Entry(rank: 1, lastSeen: new, lastActive: nil, firstSeen: old),
+            WindowIdentity.key(bundleIdentifier: "com.safari", windowTitle: "CameraSDK"):
+                WindowOrderStore.Entry(rank: 2, lastSeen: new, lastActive: nil, firstSeen: new)
+        ]
+
+        // 复用的 ID 40 远小于 81947，但 CameraSDK 的 firstSeen 更晚——它必须排在后面
+        XCTAssertEqual(
+            DockPreviewManager.sortForDockPreview([recycled, stable], entries: entries).map(\.id),
+            [81947, 40],
+            "ID 回收复用不应影响程序坞预览顺序"
+        )
+    }
+
+    /// 无记录的窗口排在有记录的窗口之后（视为最新创建）。
+    func testDockPreviewSortPlacesUnrecordedWindowsLast() {
+        let recorded = makeWindow(id: 900, title: "老窗口")
+        let unrecorded = makeWindow(id: 100, title: "新窗口")
+        let entries: [String: WindowOrderStore.Entry] = [
+            WindowIdentity.key(bundleIdentifier: "com.safari", windowTitle: "老窗口"):
+                WindowOrderStore.Entry(rank: 1, lastSeen: Date(), lastActive: nil, firstSeen: Date(timeIntervalSince1970: 500))
+        ]
+
+        XCTAssertEqual(
+            DockPreviewManager.sortForDockPreview([unrecorded, recorded], entries: entries).map(\.id),
+            [900, 100],
+            "无 firstSeen 记录的窗口应排在所有有记录的窗口之后"
+        )
     }
 
     // MARK: - 非标准窗口判定测试
@@ -749,5 +790,182 @@ final class DockPreviewDesignTokensTests: XCTestCase {
             generator.getCachedPreviewSync(for: original),
             "身份不一致的条目应被清除，避免继续显示旧窗口的截图"
         )
+    }
+}
+
+// MARK: - 程序坞预览窗口定位单元测试
+
+final class DockPreviewWindowResolutionTests: XCTestCase {
+
+    // MARK: - AX 标题定位
+
+    func testMatchByAXTitleFindsUniqueWindow() {
+        let windows = [
+            makeWindow(id: 1, title: "", axTitle: "uniapp-model"),
+            makeWindow(id: 2, title: "", axTitle: "WindowsSwitcher")
+        ]
+        let liveAXTitles: [CGWindowID: String] = [1: "uniapp-model", 2: "WindowsSwitcher"]
+
+        let matched = WindowActivationResolver.matchByAXTitle(
+            candidates: windows,
+            liveAXTitles: liveAXTitles,
+            expectedAXTitle: "WindowsSwitcher"
+        )
+        XCTAssertEqual(matched?.id, 2)
+    }
+
+    func testMatchByAXTitleRefusesWhenMultipleWindowsShareTitle() {
+        // 同一应用两个同名窗口：命中多个时必须放弃，不能猜
+        let windows = [
+            makeWindow(id: 1, title: "", axTitle: "同名"),
+            makeWindow(id: 2, title: "", axTitle: "同名")
+        ]
+        let liveAXTitles: [CGWindowID: String] = [1: "同名", 2: "同名"]
+
+        XCTAssertNil(
+            WindowActivationResolver.matchByAXTitle(
+                candidates: windows,
+                liveAXTitles: liveAXTitles,
+                expectedAXTitle: "同名"
+            ),
+            "多个同名窗口时不得随便选一个"
+        )
+    }
+
+    func testMatchByAXTitleReturnsNilWhenNoMatch() {
+        let windows = [makeWindow(id: 1, title: "", axTitle: "A")]
+        let liveAXTitles: [CGWindowID: String] = [1: "A"]
+
+        XCTAssertNil(
+            WindowActivationResolver.matchByAXTitle(
+                candidates: windows,
+                liveAXTitles: liveAXTitles,
+                expectedAXTitle: "已经改掉的标题"
+            )
+        )
+    }
+
+    // MARK: - CG 标题 + 几何定位
+
+    func testMatchByTitleAndGeometryFindsUniqueWindow() {
+        let snapshot = makeWindow(id: 1, title: "文档", frame: CGRect(x: 100, y: 200, width: 800, height: 600))
+        let candidate = makeWindow(id: 9, title: "文档", frame: CGRect(x: 110, y: 205, width: 805, height: 605))
+
+        let matched = WindowActivationResolver.matchByTitleAndGeometry(
+            candidates: [candidate],
+            snapshot: snapshot
+        )
+        XCTAssertEqual(matched?.id, 9)
+    }
+
+    func testMatchByTitleAndGeometryRefusesAmbiguousCandidates() {
+        // 同应用、同标题、位置相同：只能放弃，不能猜错窗口
+        let snapshot = makeWindow(id: 1, title: "文档", frame: CGRect(x: 0, y: 0, width: 1728, height: 999))
+        let a = makeWindow(id: 8, title: "文档", frame: CGRect(x: 0, y: 0, width: 1728, height: 999))
+        let b = makeWindow(id: 9, title: "文档", frame: CGRect(x: 0, y: 0, width: 1728, height: 999))
+
+        XCTAssertNil(
+            WindowActivationResolver.matchByTitleAndGeometry(
+                candidates: [a, b],
+                snapshot: snapshot
+            )
+        )
+    }
+
+    func testMatchByTitleAndGeometryIgnoresEmptyTitle() {
+        // 后台应用 CG 标题为空：空标题不应参与匹配
+        let snapshot = makeWindow(id: 1, title: "", frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+        let candidate = makeWindow(id: 9, title: "", frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+
+        XCTAssertNil(
+            WindowActivationResolver.matchByTitleAndGeometry(
+                candidates: [candidate],
+                snapshot: snapshot
+            )
+        )
+    }
+
+    // MARK: - 卡片标题
+
+    func testDisplayTitlePrefersCGTitle() {
+        XCTAssertEqual(
+            DockPreviewItem.displayTitle(cgTitle: "CG 标题", axTitle: "AX 标题", appName: "App"),
+            "CG 标题"
+        )
+    }
+
+    func testDisplayTitleFallsBackToAXTitleForBackgroundApps() {
+        XCTAssertEqual(
+            DockPreviewItem.displayTitle(cgTitle: "", axTitle: "AX 标题", appName: "App"),
+            "AX 标题",
+            "后台应用 CG 标题为空，必须用 AX 标题区分窗口"
+        )
+    }
+
+    func testDisplayTitleFallsBackToAppNameWhenNoTitleAvailable() {
+        XCTAssertEqual(
+            DockPreviewItem.displayTitle(cgTitle: "", axTitle: nil, appName: "App"),
+            "App"
+        )
+        XCTAssertEqual(
+            DockPreviewItem.displayTitle(cgTitle: "", axTitle: "", appName: "App"),
+            "App"
+        )
+    }
+
+    // MARK: - Helpers
+
+    private func makeWindow(
+        id: CGWindowID,
+        title: String,
+        axTitle: String? = nil,
+        frame: CGRect = CGRect(x: 0, y: 0, width: 800, height: 600),
+        ownerPID: pid_t = 4242
+    ) -> WindowModel {
+        WindowModel(
+            id: id,
+            appName: "TRAE CN",
+            bundleIdentifier: "com.trae.app",
+            windowTitle: title,
+            appIcon: NSImage(),
+            frame: frame,
+            isMinimized: false,
+            isHidden: false,
+            isOnScreen: true,
+            lastActiveTime: Date(),
+            windowLayer: 0,
+            ownerPID: ownerPID,
+            isStandardWindow: true
+        )
+    }
+}
+
+// MARK: - 激活意图裁决单元测试
+
+final class ActivationIntentTests: XCTestCase {
+
+    func testExplicitIntentWinsOverObservation() {
+        // 跨应用激活：系统把应用自己的窗口抬到前面，焦点轮询读到它并想顶掉意图。
+        // 显式意图必须胜出，否则聚焦被取消 → "点的是 A，弹出来的是 B"。
+        XCTAssertTrue(
+            ActivationIntent.isCurrent(pending: 36272, lastActivated: 122140, windowID: 36272),
+            "显式激活意图不能被被动观测顶掉"
+        )
+    }
+
+    func testNewerIntentSupersedesOlderRequest() {
+        XCTAssertFalse(
+            ActivationIntent.isCurrent(pending: 999, lastActivated: 36272, windowID: 36272),
+            "更新的显式激活必须让旧请求失效"
+        )
+    }
+
+    func testFallsBackToLastActivatedWhenNoIntent() {
+        XCTAssertTrue(ActivationIntent.isCurrent(pending: nil, lastActivated: 42, windowID: 42))
+        XCTAssertFalse(ActivationIntent.isCurrent(pending: nil, lastActivated: 42, windowID: 43))
+    }
+
+    func testNilIntentAndNilLastActivatedIsNotCurrent() {
+        XCTAssertFalse(ActivationIntent.isCurrent(pending: nil, lastActivated: nil, windowID: 42))
     }
 }

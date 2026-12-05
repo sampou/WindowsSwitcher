@@ -352,7 +352,12 @@ enum WindowIdentity {
         } else {
             title = window.windowTitle
         }
-        return "\(window.bundleIdentifier)|\(title)"
+        return key(bundleIdentifier: window.bundleIdentifier, windowTitle: title)
+    }
+
+    /// 生成窗口身份键（无窗口模型时的重载）
+    static func key(bundleIdentifier: String, windowTitle: String) -> String {
+        return "\(bundleIdentifier)|\(windowTitle)"
     }
 
     /// 批量读取 AX 标题：每个进程一次查询，返回 窗口ID -> 标题。
@@ -363,27 +368,38 @@ enum WindowIdentity {
 
         var result: [CGWindowID: String] = [:]
         for pid in Set(windows.map(\.ownerPID)) {
-            let axApp = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(axApp, 0.05)
+            let ids = Set(windows.filter { $0.ownerPID == pid }.map(\.id))
+            result.merge(axTitles(for: pid, windowIDs: ids)) { _, new in new }
+        }
+        return result
+    }
 
-            var windowList: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowList) == .success,
-                  let axWindows = windowList as? [AXUIElement] else { continue }
+    /// 读取单个进程的 AX 标题，只返回指定窗口 ID 的结果。
+    ///
+    /// 点击时按进程查询，避免为全部窗口付出 AX 查询代价。
+    static func axTitles(for pid: pid_t, windowIDs: Set<CGWindowID>) -> [CGWindowID: String] {
+        guard !windowIDs.isEmpty else { return [:] }
 
-            let candidateIDs = Set(windows.filter { $0.ownerPID == pid }.map(\.id))
-            for axWindow in axWindows {
-                AXUIElementSetMessagingTimeout(axWindow, 0.05)
+        var result: [CGWindowID: String] = [:]
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.05)
 
-                var cgWindowID: CGWindowID = 0
-                guard _AXUIElementGetWindow(axWindow, &cgWindowID) == .success,
-                      candidateIDs.contains(cgWindowID) else { continue }
+        var windowList: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowList) == .success,
+              let axWindows = windowList as? [AXUIElement] else { return [:] }
 
-                var titleRef: CFTypeRef?
-                guard AXUIElementCopyAttributeValue(axWindow, kAXTitleAttribute as CFString, &titleRef) == .success,
-                      let title = titleRef as? String, !title.isEmpty else { continue }
+        for axWindow in axWindows {
+            AXUIElementSetMessagingTimeout(axWindow, 0.05)
 
-                result[cgWindowID] = title
-            }
+            var cgWindowID: CGWindowID = 0
+            guard _AXUIElementGetWindow(axWindow, &cgWindowID) == .success,
+                  windowIDs.contains(cgWindowID) else { continue }
+
+            var titleRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(axWindow, kAXTitleAttribute as CFString, &titleRef) == .success,
+                  let title = titleRef as? String, !title.isEmpty else { continue }
+
+            result[cgWindowID] = title
         }
         return result
     }
@@ -456,13 +472,80 @@ enum WindowOrderPersistence {
         var rank = base
         for window in orderedWindows {
             guard let key = keys[window.id] else { continue }
-            entries[key] = WindowOrderStore.Entry(rank: rank, lastSeen: now)
+            let previousEntry = previous[key]
+            entries[key] = WindowOrderStore.Entry(
+                rank: rank,
+                lastSeen: now,
+                lastActive: window.lastActiveTime,
+                // 首次见到时间只记录一次：旧记录沿用，旧版快照缺字段时用 lastSeen 回填，
+                // 全新窗口记为当前时间。程序坞预览按它排序，与名次（随使用变化）无关。
+                firstSeen: previousEntry?.firstSeen ?? previousEntry?.lastSeen ?? now
+            )
             rank &-= 1
         }
         for (key, entry) in previous where entries[key] == nil && entry.lastSeen >= cutoff {
             entries[key] = entry
         }
         return entries
+    }
+}
+
+/// 激活意图的裁决（纯逻辑，便于单元测试）。
+///
+/// 显式激活（用户点了某个窗口）与被动观测（焦点轮询、激活通知读到当前焦点）
+/// 必须分开：跨应用激活时系统先把应用自己的窗口抬到前面，焦点轮询会读到它，
+/// 若以观测结果判定"这次聚焦是否仍然有效"，真正的聚焦会被误判为过期而取消，
+/// 表现为"点的是 A，弹出来的是 B"。
+enum ActivationIntent {
+    /// 当前请求是否仍是最新的一次显式激活。
+    ///
+    /// - Parameters:
+    ///   - pending: 显式激活意图（只由 activateWindow 写入）
+    ///   - lastActivated: 最近一次显式激活的窗口
+    ///   - windowID: 待判定的窗口
+    static func isCurrent(
+        pending: CGWindowID?,
+        lastActivated: CGWindowID?,
+        windowID: CGWindowID
+    ) -> Bool {
+        if let pending { return pending == windowID }
+        return lastActivated == windowID
+    }
+}
+
+/// 窗口定位的纯逻辑（便于单元测试，不触碰系统枚举与 AX）。
+enum WindowActivationResolver {
+    /// 按 AX 标题定位窗口：标题唯一命中才算命中。
+    ///
+    /// AX 标题在应用退到后台后依然存在，而 CG 标题此时为空——后台应用在程序坞预览里
+    /// 只能靠 AX 标题区分同一应用的多个窗口。命中多个时返回 nil，宁可不激活，
+    /// 也不激活到另一个窗口。
+    static func matchByAXTitle(
+        candidates: [WindowModel],
+        liveAXTitles: [CGWindowID: String],
+        expectedAXTitle: String
+    ) -> WindowModel? {
+        let matched = candidates.filter { liveAXTitles[$0.id] == expectedAXTitle }
+        guard matched.count == 1 else { return nil }
+        return matched[0]
+    }
+
+    /// 按 CG 标题 + 几何定位窗口：仅在唯一命中时返回。
+    static func matchByTitleAndGeometry(
+        candidates: [WindowModel],
+        snapshot: WindowModel
+    ) -> WindowModel? {
+        let matched = candidates.filter { candidate in
+            candidate.ownerPID == snapshot.ownerPID
+                && !candidate.windowTitle.isEmpty
+                && candidate.windowTitle == snapshot.windowTitle
+                && abs(candidate.frame.origin.x - snapshot.frame.origin.x) < 24
+                && abs(candidate.frame.origin.y - snapshot.frame.origin.y) < 24
+                && abs(candidate.frame.width - snapshot.frame.width) < 24
+                && abs(candidate.frame.height - snapshot.frame.height) < 24
+        }
+        guard matched.count == 1 else { return nil }
+        return matched[0]
     }
 }
 
@@ -780,6 +863,14 @@ class WindowManager: WindowManagerProtocol {
     private var windowCache: [CGWindowID: WindowModel] = [:]
     /// 是否至少完成过一次成功的系统窗口枚举；与“已有空快照”是不同状态。
     private var hasWindowSnapshotBaseline = false
+
+    /// 会话内新建窗口的创建时间：新窗口的标题常在创建后几秒才从占位标题就位为真实标题，
+    /// 在此窗口期内标题变化需要重新锚定 firstSeen（见 getAllWindows 的重置逻辑）。
+    private var youngWindowCreationDates: [CGWindowID: Date] = [:]
+
+    /// 新窗口身份锚定期：创建后这段时间内的标题变化视为"身份确立"，超时后的标题变化
+    /// （浏览器切标签等）不再重置 firstSeen。
+    static let youngWindowIdentitySettleWindow: TimeInterval = 30
     private var observers: [NSObjectProtocol] = []
 
     // 窗口列表缓存（避免频繁调用 CGWindowListCopyWindowInfo）
@@ -860,6 +951,14 @@ class WindowManager: WindowManagerProtocol {
     // 记录刚激活的窗口（防止 didActivateApplicationNotification 错误更新其他窗口）
     private var lastActivatedWindowID: CGWindowID?
     private var lastActivatedTime: Date?
+
+    /// 显式激活意图：只由 `activateWindow` 写入，只有更新的显式激活才会替换它。
+    ///
+    /// 被动观测（焦点轮询、激活通知）不得改写它：跨应用激活时，系统会把应用自己
+    /// 之前置的窗口抬到前面，焦点轮询随即读到那个窗口并记为"最近激活"，
+    /// 正在进行的聚焦就会被判定为"已有更新的激活请求"而取消——
+    /// 结果是"点的是 A，弹出来的却是 B"。
+    private var pendingActivationWindowID: CGWindowID?
     private var axFilterCircuitBreaker = AXWindowFilteringCircuitBreaker()
 
     private init() {}
@@ -987,9 +1086,8 @@ class WindowManager: WindowManagerProtocol {
         let onScreenIDs = Set(onScreenWindows.map(\.id))
         let minimizedWindows = minimizedWindowProvider.cachedWindows(excluding: onScreenIDs).map { model in
             let cachedTime = windowCache[model.id]?.lastActiveTime
-            let time = cachedTime ?? WindowActivityStore.shared.getLastActiveTime(
-                bundleIdentifier: model.bundleIdentifier,
-                windowTitle: model.windowTitle
+            let time = cachedTime ?? WindowOrderStore.shared.lastActiveTime(
+                identityKey: WindowIdentity.key(for: model)
             ) ?? model.lastActiveTime
             return model.withLastActiveTime(time)
         }
@@ -1002,6 +1100,33 @@ class WindowManager: WindowManagerProtocol {
         let currentWindowIDs = Set(windows.map(\.id))
         let staleWindowIDs = Set(windowCache.keys).subtracting(currentWindowIDs)
 
+        // 会话内新出现的窗口身份需要重置 firstSeen：
+        // - 新建窗口：不继承同名已关闭窗口记录的首次见到时间（否则重开同名文件会排到程序坞预览最前）；
+        // - 标题从空变为可知：身份键此时才真正确立，同样重置；
+        // - 新窗口（30 秒内）标题发生变化：创建瞬间的标题常是应用占位标题（如 Electron 的
+        //   "TRAE CN"），真实标题几秒后才就位——占位标题锚定了错误的键，标题就位时必须重新锚定，
+        //   否则新窗口仍会继承同名旧记录排到最前。老窗口的标题变化（浏览器切标签）不重置。
+        // 标题之间的正常变化（浏览器切标签）不重置——只在空→非空转变时触发。
+        var firstSeenResetKeys = Set<String>()
+        for event in windowEvents {
+            if case .windowCreated(let model) = event {
+                firstSeenResetKeys.insert(WindowIdentity.key(for: model))
+                youngWindowCreationDates[model.id] = now
+            }
+        }
+        for window in windows {
+            if let previous = windowCache[window.id] {
+                let becameKnown = previous.windowTitle.isEmpty && !window.windowTitle.isEmpty
+                let isYoung = youngWindowCreationDates[window.id].map {
+                    now.timeIntervalSince($0) < Self.youngWindowIdentitySettleWindow
+                } ?? false
+                let titleChanged = previous.windowTitle != window.windowTitle
+                if becameKnown || (titleChanged && isYoung) {
+                    firstSeenResetKeys.insert(WindowIdentity.key(for: window))
+                }
+            }
+        }
+
         for window in windows {
             windowCache[window.id] = window
             if window.id == pendingFocusedWindowID,
@@ -1012,13 +1137,24 @@ class WindowManager: WindowManagerProtocol {
             }
             // 不把 CGWindow 枚举顺序当作 MRU；其他新窗口等待真实焦点/激活事件记录活动。
         }
-        staleWindowIDs.forEach { windowCache.removeValue(forKey: $0) }
+        staleWindowIDs.forEach {
+            windowCache.removeValue(forKey: $0)
+            youngWindowCreationDates.removeValue(forKey: $0)
+        }
         // 远程桌面/虚拟显示短暂丢失窗口时，不删除活动序号；窗口重新出现仍沿用原有 MRU 元数据。
         hasWindowSnapshotBaseline = true
 
         let revision = activitySequence.revision
         let activitySequenceSnapshot = activitySequence.snapshot()
         stateLock.unlock()
+
+        // firstSeen 重置放在锁外：UserDefaults 读写不应持有 stateLock。
+        if !firstSeenResetKeys.isEmpty {
+            let resetTime = Date()
+            for key in firstSeenResetKeys {
+                WindowOrderStore.shared.resetFirstSeen(identityKey: key, at: resetTime)
+            }
+        }
 
         // 排序闭包不得持有 WindowManager.stateLock。
         let sortedWindows = WindowOrdering().sort(
@@ -1087,8 +1223,8 @@ class WindowManager: WindowManagerProtocol {
         let snapshot = WindowOrderStore.shared.load()
         guard !snapshot.entries.isEmpty else { return }
 
-        let axTitles = WindowIdentity.axTitles(for: windows)
-        let keys = WindowIdentity.keys(for: windows, axTitles: axTitles)
+        // 与持久化写入方保持一致的 CG 标题键（AX 标题键会导致 Chrome 等应用的记录查不到）
+        let keys = Dictionary(uniqueKeysWithValues: windows.map { ($0.id, WindowIdentity.key(for: $0)) })
         let ranks = WindowOrderPersistence.restoreRanks(
             for: windows,
             keys: keys,
@@ -1166,30 +1302,34 @@ class WindowManager: WindowManagerProtocol {
     /// 重新打开该窗口时可以回到原来的位置。
     private func persistWindowOrder(_ orderedWindows: [WindowModel]) {
         let store = WindowOrderStore.shared
-        let snapshot = store.load()
         // 用当前活动序号重新排序：快照可能是恢复名次之前捕获的，
         // 直接落盘会把尚未恢复的顺序写回去。
         let currentSequence = activitySequence.snapshot()
         let ordered = WindowOrdering().sort(orderedWindows, by: .recent, activitySequence: currentSequence)
-        let axTitles = WindowIdentity.axTitles(for: ordered)
-        let keys = WindowIdentity.keys(for: ordered, axTitles: axTitles)
+        // 身份键必须与读取方（程序坞排序、lastActiveTime 查询）一致，统一用 CG 标题键。
+        // 此前持久化偏好 AX 标题，而 Chrome 等应用的 AX 标题带" - Google Chrome"后缀，
+        // 记录落在排序查不到的键上，窗口被误判为"无记录"排到最后。
+        let keys = Dictionary(uniqueKeysWithValues: ordered.map { ($0.id, WindowIdentity.key(for: $0)) })
 
         let now = Date()
         let cutoff = now.addingTimeInterval(-WindowOrderStore.retentionInterval)
-        let base = WindowOrderPersistence.nextRankBase(
-            counter: snapshot.counter,
-            windowCount: ordered.count
-        )
-        let entries = WindowOrderPersistence.mergedEntries(
-            orderedWindows: ordered,
-            keys: keys,
-            previous: snapshot.entries,
-            base: base,
-            now: now,
-            cutoff: cutoff
-        )
-
-        store.save(WindowOrderStore.Snapshot(entries: entries, counter: base))
+        // 原子更新：读-改-写必须在锁内完成。否则与 firstSeen 重置并发时，
+        // 用旧快照计算的 entries 保存后会覆盖掉刚发生的重置（新窗口重新排到最前）。
+        store.update { snapshot in
+            let base = WindowOrderPersistence.nextRankBase(
+                counter: snapshot.counter,
+                windowCount: ordered.count
+            )
+            snapshot.entries = WindowOrderPersistence.mergedEntries(
+                orderedWindows: ordered,
+                keys: keys,
+                previous: snapshot.entries,
+                base: base,
+                now: now,
+                cutoff: cutoff
+            )
+            snapshot.counter = base
+        }
     }
 
     /// 会话中途出现的窗口若在存储里有旧名次，按旧名次补种。
@@ -1221,8 +1361,8 @@ class WindowManager: WindowManagerProtocol {
         let snapshot = WindowOrderStore.shared.load()
         guard !snapshot.entries.isEmpty else { return }
 
-        let axTitles = WindowIdentity.axTitles(for: candidates)
-        let keys = WindowIdentity.keys(for: candidates, axTitles: axTitles)
+        // 与持久化写入方一致的 CG 标题键
+        let keys = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, WindowIdentity.key(for: $0)) })
         var seeded = false
         for window in candidates {
             guard let key = keys[window.id], let entry = snapshot.entries[key] else { continue }
@@ -1336,6 +1476,10 @@ class WindowManager: WindowManagerProtocol {
     }
 
     /// 调用方必须已持有 stateLock。
+    ///
+    /// 注意：这里只更新"观察到的焦点窗口"，不写 `lastActivatedWindowID`。
+    /// 那两个字段表示"我们显式激活了哪个窗口"，被动观测不能冒充显式意图，
+    /// 否则跨应用激活时会被焦点轮询抢先改写，把真正的聚焦请求判成过期。
     private func updateActivityLocked(for model: WindowModel, at time: Date) {
         windowCache[model.id] = WindowModel(
             id: model.id,
@@ -1354,8 +1498,6 @@ class WindowManager: WindowManagerProtocol {
         )
         recordActivityLocked(windowID: model.id)
         lastFocusedWindowID = model.id
-        lastActivatedWindowID = model.id
-        lastActivatedTime = time
     }
 
     /// 后台推进最小化窗口判定。
@@ -1433,15 +1575,37 @@ class WindowManager: WindowManagerProtocol {
         return windows
     }
 
+    /// 实时查询窗口当前的边界（CG 全局坐标，左上原点）。
+    ///
+    /// 大预览显示时用它代替悬停瞬间缓存的 `windowModel.frame`：快照可能过时/偏小，
+    /// 导致画面按旧尺寸绘制而整体缩小。实测边界在数学上等于窗口当前实际尺寸。
+    static func currentBounds(of windowID: CGWindowID) -> CGRect? {
+        guard windowID != 0,
+              let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]]
+        else { return nil }
+
+        guard let info = list.first(where: {
+            ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID
+        }), let bounds = info[kCGWindowBounds as String] as? [String: Any] else {
+            return nil
+        }
+
+        return CGRect(
+            x: (bounds["X"] as? NSNumber)?.doubleValue ?? 0,
+            y: (bounds["Y"] as? NSNumber)?.doubleValue ?? 0,
+            width: (bounds["Width"] as? NSNumber)?.doubleValue ?? 0,
+            height: (bounds["Height"] as? NSNumber)?.doubleValue ?? 0
+        )
+    }
+
     /// 解析窗口的最近使用时间：优先内存缓存，其次持久化记录。
     private func resolvedLastActive(for model: WindowModel) -> Date {
         stateLock.lock()
         let cached = windowCache[model.id]?.lastActiveTime
         stateLock.unlock()
         if let cached { return cached }
-        return WindowActivityStore.shared.getLastActiveTime(
-            bundleIdentifier: model.bundleIdentifier,
-            windowTitle: model.windowTitle
+        return WindowOrderStore.shared.lastActiveTime(
+            identityKey: WindowIdentity.key(for: model)
         ) ?? model.lastActiveTime
     }
 
@@ -1450,8 +1614,21 @@ class WindowManager: WindowManagerProtocol {
     /// 预览面板持有的是悬停时的快照：点击时窗口可能已经关闭，或 CGWindowID 已被系统
     /// 回收给另一个窗口。直接激活旧快照会命中另一个窗口，因此这里重新枚举并校验归属；
     /// 目标确实消失时返回 nil，宁可不激活，也不激活到别的窗口。
-    func resolveWindowForActivation(_ snapshot: WindowModel) -> WindowModel? {
+    ///
+    /// - Parameter axTitle: 悬停时读到的 AX 标题。CG 标题只在应用处于前台时有值，
+    ///   后台应用在程序坞预览里 CG 标题为空，这时只有 AX 标题能确认"还是那个窗口"。
+    func resolveWindowForActivation(_ snapshot: WindowModel, axTitle: String? = nil) -> WindowModel? {
         let current = getAllWindows(forceRefresh: true)
+
+        // AX 标题只查目标应用所在进程，避免为全部窗口付出 AX 查询代价。
+        let expectedAXTitle = (axTitle?.isEmpty == false) ? axTitle : nil
+        var liveAXTitles: [CGWindowID: String] = [:]
+        if expectedAXTitle != nil {
+            liveAXTitles = WindowIdentity.axTitles(
+                for: snapshot.ownerPID,
+                windowIDs: Set(current.map(\.id))
+            )
+        }
 
         // 首选：ID、归属进程与 bundle 均未变化，且标题或几何仍与快照一致。
         // 只比 ID/进程不够：CGWindowID 会被窗口服务器回收给同应用的新建窗口，
@@ -1462,28 +1639,49 @@ class WindowManager: WindowManagerProtocol {
                 && $0.bundleIdentifier == snapshot.bundleIdentifier
                 && Self.isSameWindow($0, snapshot)
         }) {
+            // AX 标题不一致只记录不拒绝：窗口标题本身会变（文档改名、网页标题更新、
+            // IDE 切换工程），此时 ID 仍然指向同一个窗口，拒绝反而会让点击无响应。
+            if let expectedAXTitle, let liveAXTitle = liveAXTitles[live.id], liveAXTitle != expectedAXTitle {
+                Logger.debug("[DockManager] 窗口标题已变化: \(expectedAXTitle) -> \(liveAXTitle)")
+            }
             return live
         }
 
-        // 兜底：应用重建窗口导致 ID 变化时，用“同进程 + 标题 + 几何”做一次受限匹配；
-        // 命中多个候选时放弃激活，避免猜错窗口。
-        let candidates = current.filter { candidate in
-            candidate.ownerPID == snapshot.ownerPID
-                && !candidate.windowTitle.isEmpty
-                && candidate.windowTitle == snapshot.windowTitle
-                && abs(candidate.frame.origin.x - snapshot.frame.origin.x) < 24
-                && abs(candidate.frame.origin.y - snapshot.frame.origin.y) < 24
-                && abs(candidate.frame.width - snapshot.frame.width) < 24
-                && abs(candidate.frame.height - snapshot.frame.height) < 24
+        // 兜底一：AX 标题唯一命中。窗口重建导致 ID 变化时，
+        // 后台应用（CG 标题为空）只能靠 AX 标题找回同一个窗口。
+        if let expectedAXTitle {
+            if let matched = WindowActivationResolver.matchByAXTitle(
+                candidates: current,
+                liveAXTitles: liveAXTitles,
+                expectedAXTitle: expectedAXTitle
+            ) {
+                Logger.operation(
+                    "窗口重新解析",
+                    detail: "\(snapshot.appName) - \(expectedAXTitle)",
+                    result: "按 AX 标题匹配"
+                )
+                return matched
+            }
+            // AX 标题是更可靠的窗口身份：它匹配不上时不再退回"标题 + 几何"兜底，
+            // 那种兜底在同应用多窗口、位置相同的情况下会激活到另一个窗口。
+            Logger.warning(
+                "[DockManager] AX 标题未唯一命中，放弃激活: \(snapshot.appName) - \(expectedAXTitle)"
+            )
+            return nil
         }
 
-        if candidates.count == 1 {
+        // 兜底二：应用重建窗口导致 ID 变化时，用“同进程 + 标题 + 几何”做一次受限匹配；
+        // 命中多个候选时放弃激活，避免猜错窗口。
+        if let matched = WindowActivationResolver.matchByTitleAndGeometry(
+            candidates: current,
+            snapshot: snapshot
+        ) {
             Logger.operation(
                 "窗口重新解析",
                 detail: "\(snapshot.appName) - \(snapshot.windowTitle)",
                 result: "按标题与几何匹配"
             )
-            return candidates[0]
+            return matched
         }
 
         return nil
@@ -1547,13 +1745,15 @@ class WindowManager: WindowManagerProtocol {
         lastFocusedWindowID = window.id
         lastActivatedWindowID = window.id
         lastActivatedTime = now
+        // 显式激活意图：跨应用激活后，系统会把应用自己前置的窗口抬到前面，
+        // 焦点轮询随即读到那个窗口。聚焦请求必须只认这份意图，不能被观测结果顶掉。
+        pendingActivationWindowID = window.id
         stateLock.unlock()
 
         // 持久化保存窗口活动时间（异步执行，不阻塞激活）
         DispatchQueue.global(qos: .utility).async {
-            WindowActivityStore.shared.saveLastActiveTime(
-                bundleIdentifier: window.bundleIdentifier,
-                windowTitle: window.windowTitle,
+            WindowOrderStore.shared.updateLastActiveTime(
+                identityKey: WindowIdentity.key(for: window),
                 time: now
             )
         }
@@ -1626,6 +1826,7 @@ class WindowManager: WindowManagerProtocol {
             let actualWindowID = self.getFocusedWindowID(pid: window.ownerPID)
             if actualWindowID == window.id {
                 Logger.operation("窗口聚焦确认", detail: "\(window.appName) - \(window.windowTitle) (ID: \(window.id))", result: "成功")
+                self.clearActivationIntent(for: window.id)
             } else {
                 self.retryWindowFocusIfNeeded(window, attempt: attempt, actualWindowID: actualWindowID)
             }
@@ -1650,6 +1851,7 @@ class WindowManager: WindowManagerProtocol {
                 detail: "目标 ID: \(window.id), 实际 ID: \(actualWindowID.map(String.init) ?? "未知")",
                 result: "失败 - 已耗尽重试"
             )
+            clearActivationIntent(for: window.id)
             return
         }
         Logger.operation(
@@ -1678,10 +1880,28 @@ class WindowManager: WindowManagerProtocol {
     }
 
     /// 判断异步聚焦任务是否仍对应最新一次窗口激活请求。
+    /// 当前请求是否仍然是最新的一次显式激活。
+    ///
+    /// 以"显式激活意图"为准，而不是"最近观察到的焦点窗口"：
+    /// 跨应用激活时系统会先抬起应用自己的窗口，被动观测会读到它，
+    /// 若以观测结果判定新鲜度，真正的聚焦请求会被误判为过期而取消。
     private func isCurrentActivation(_ windowID: CGWindowID) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return lastActivatedWindowID == windowID
+        return ActivationIntent.isCurrent(
+            pending: pendingActivationWindowID,
+            lastActivated: lastActivatedWindowID,
+            windowID: windowID
+        )
+    }
+
+    /// 结束一次显式激活意图（成功或重试耗尽）。
+    private func clearActivationIntent(for windowID: CGWindowID) {
+        stateLock.lock()
+        if pendingActivationWindowID == windowID {
+            pendingActivationWindowID = nil
+        }
+        stateLock.unlock()
     }
 
     /// 聚焦指定窗口
@@ -2127,7 +2347,7 @@ class WindowManager: WindowManagerProtocol {
 
         // BUG-011: lastActiveTime 始终为 Date()，无法反映真实 LRU 顺序
         // 优先级：内存缓存 > 持久化存储 > 当前时间
-        // 新窗口（不在缓存中）且在屏幕上：直接用 Date()，避免 WindowActivityStore
+        // 新窗口（不在缓存中）且在屏幕上：直接用 Date()，避免持久化记录
         // 返回旧时间戳导致新窗口排序靠后（如同名浏览器标签）
         let lastActive: Date
         if let cached = windowCache[windowID]?.lastActiveTime {
@@ -2135,9 +2355,11 @@ class WindowManager: WindowManagerProtocol {
         } else if isOnScreen {
             lastActive = Date()
         } else {
-            lastActive = WindowActivityStore.shared.getLastActiveTime(
-                bundleIdentifier: appInfo.bundleIdentifier,
-                windowTitle: windowTitle
+            lastActive = WindowOrderStore.shared.lastActiveTime(
+                identityKey: WindowIdentity.key(
+                    bundleIdentifier: appInfo.bundleIdentifier,
+                    windowTitle: windowTitle
+                )
             ) ?? Date()
         }
 

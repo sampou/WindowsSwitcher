@@ -157,19 +157,3 @@ private struct ValidatedWindow {
     let reference: AccessibilityWindowReference
     let capabilities: AccessibilityWindowCapabilities
 }
-
-private extension CGRect {
-    var isFiniteLayoutFrame: Bool {
-        minX.isFinite && minY.isFinite && width.isFinite && height.isFinite && width > 0 && height > 0
-    }
-
-    func isApproximatelyEqual(to other: CGRect, tolerance: CGFloat) -> Bool {
-        hasApproximatelyEqualPosition(to: other, tolerance: tolerance)
-            && abs(width - other.width) <= tolerance
-            && abs(height - other.height) <= tolerance
-    }
-
-    func hasApproximatelyEqualPosition(to other: CGRect, tolerance: CGFloat) -> Bool {
-        abs(minX - other.minX) <= tolerance && abs(minY - other.minY) <= tolerance
-    }
-}

@@ -116,16 +116,6 @@ class FilterEngine {
         ordering.sort(windows, by: order)
     }
 
-    // 应用分组排序：将最活跃应用的窗口排前面
-    func sortByAppGroup(_ windows: [WindowModel], targetAppBundleID: String?) -> [WindowModel] {
-        ordering.sortByAppGroup(windows, targetAppBundleID: targetAppBundleID)
-    }
-
-    // 带目标应用的应用分组排序
-    func sortByAppGroupWithTarget(_ windows: [WindowModel], targetAppBundleID: String) -> [WindowModel] {
-        ordering.sortByAppGroup(windows, targetAppBundleID: targetAppBundleID)
-    }
-
     func filterAndSort(_ windows: [WindowModel], criteria: FilterCriteria, order: SortOrder) -> [WindowModel] {
         filterAndSort(windows, criteria: criteria, order: order, activitySequence: [:])
     }

@@ -35,6 +35,26 @@ extension String {
     }
 }
 
+// MARK: - CGRect 布局几何辅助（原分散在 WindowLayout 三个文件中的重复实现）
+extension CGRect {
+    /// 有效的窗口布局框：坐标与尺寸有限、且宽高为正
+    var isFiniteLayoutFrame: Bool {
+        minX.isFinite && minY.isFinite && width.isFinite && height.isFinite && width > 0 && height > 0
+    }
+
+    /// 位置与尺寸均在容差内近似相等
+    func isApproximatelyEqual(to other: CGRect, tolerance: CGFloat) -> Bool {
+        hasApproximatelyEqualPosition(to: other, tolerance: tolerance)
+            && abs(width - other.width) <= tolerance
+            && abs(height - other.height) <= tolerance
+    }
+
+    /// 仅位置（minX/minY）在容差内近似相等
+    func hasApproximatelyEqualPosition(to other: CGRect, tolerance: CGFloat) -> Bool {
+        abs(minX - other.minX) <= tolerance && abs(minY - other.minY) <= tolerance
+    }
+}
+
 // MARK: - Notification names
 extension Notification.Name {
     static let switchHotKeyPressed = Notification.Name("com.windowsswitcher.switchHotKey")
@@ -191,70 +211,52 @@ class PermissionManager: ObservableObject {
     }
 }
 
-// MARK: - 窗口活动记录持久化管理器
-/// 用于保存窗口的最后活跃时间，实现程序重启后排序一致性
-class WindowActivityStore {
-    static let shared = WindowActivityStore()
+// MARK: - 旧版窗口活动记录迁移
+/// 旧版 WindowActivityStore 以 `window_activity_<hash>` 为键逐条存储 lastActiveTime，
+/// 现已并入 WindowOrderStore 快照（Entry.lastActive），统一持久化与清理路径。
+///
+/// 旧键是 `bundleID|title` 的 SHA256 前缀哈希，无法反查明文；
+/// 迁移时对顺序快照里的每个身份键重新计算哈希去匹配，能迁移多少迁移多少。
+/// 匹配不到的旧记录（如窗口已关闭）直接丢弃——lastActiveTime 只是排序的次级回退，丢失无碍。
+enum LegacyWindowActivityStore {
+    /// 旧存储的键前缀
+    static let keyPrefix = "window_activity_"
 
-    private let userDefaults = UserDefaults.standard
-    private let keyPrefix = "window_activity_"
-
-    private init() {}
-
-    /// 生成窗口唯一标识（使用 bundleIdentifier + windowTitle 的哈希值）
-    private func windowKey(bundleIdentifier: String, windowTitle: String) -> String {
-        let combined = "\(bundleIdentifier)|\(windowTitle)"
-        let hash = SHA256.hash(data: Data(combined.utf8))
+    /// 旧存储的键生成规则：身份键字符串的 SHA256 前 16 位十六进制
+    static func legacyKey(forIdentityKey identityKey: String) -> String {
+        let hash = SHA256.hash(data: Data(identityKey.utf8))
         let hashString = hash.compactMap { String(format: "%02x", $0) }.joined()
         return keyPrefix + String(hashString.prefix(16))
     }
 
-    /// 获取窗口的最后活跃时间
-    func getLastActiveTime(bundleIdentifier: String, windowTitle: String) -> Date? {
-        let key = windowKey(bundleIdentifier: bundleIdentifier, windowTitle: windowTitle)
-        guard let timestamp = userDefaults.object(forKey: key) as? TimeInterval else {
-            Logger.debug("WindowActivityStore: No stored time for \(bundleIdentifier) - \(windowTitle)")
-            return nil
-        }
-        let date = Date(timeIntervalSince1970: timestamp)
-        Logger.debug("WindowActivityStore: Retrieved time \(date) for \(bundleIdentifier) - \(windowTitle)")
-        return date
-    }
+    /// 将旧记录迁移进 WindowOrderStore（幂等）：迁移后删除全部旧键。
+    /// - Returns: 成功合并进快照的记录数
+    @discardableResult
+    static func migrateIntoOrderStore() -> Int {
+        let defaults = UserDefaults.standard
+        let legacyKeys = defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix(keyPrefix) }
+        guard !legacyKeys.isEmpty else { return 0 }
 
-    /// 保存窗口的最后活跃时间
-    func saveLastActiveTime(bundleIdentifier: String, windowTitle: String, time: Date) {
-        guard !bundleIdentifier.isEmpty else { return }
-        let key = windowKey(bundleIdentifier: bundleIdentifier, windowTitle: windowTitle)
-        userDefaults.set(time.timeIntervalSince1970, forKey: key)
-        Logger.debug("WindowActivityStore: Saved time \(time) for \(bundleIdentifier) - \(windowTitle)")
-    }
-
-    /// 清理过期记录（超过30天未活跃的窗口）
-    func cleanupOldRecords() {
-        let cutoffDate = Date().addingTimeInterval(-30 * 24 * 60 * 60)
-        let allKeys = userDefaults.dictionaryRepresentation().keys
-            .filter { $0.hasPrefix(keyPrefix) }
-
-        var cleanedCount = 0
-        for key in allKeys {
-            guard let timestamp = userDefaults.object(forKey: key) as? TimeInterval else { continue }
-            let date = Date(timeIntervalSince1970: timestamp)
-            if date < cutoffDate {
-                userDefaults.removeObject(forKey: key)
-                cleanedCount += 1
+        let snapshot = WindowOrderStore.shared.load()
+        var entries = snapshot.entries
+        var migratedCount = 0
+        for (identityKey, entry) in snapshot.entries where entry.lastActive == nil {
+            guard let timestamp = defaults.object(forKey: legacyKey(forIdentityKey: identityKey)) as? TimeInterval else {
+                continue
             }
+            entries[identityKey] = WindowOrderStore.Entry(
+                rank: entry.rank,
+                lastSeen: entry.lastSeen,
+                lastActive: Date(timeIntervalSince1970: timestamp)
+            )
+            migratedCount += 1
         }
-
-        if cleanedCount > 0 {
-            Logger.info("Cleaned \(cleanedCount) old window activity records")
+        if migratedCount > 0 {
+            WindowOrderStore.shared.save(WindowOrderStore.Snapshot(entries: entries, counter: snapshot.counter))
+            Logger.info("迁移了 \(migratedCount) 条旧窗口活动记录到顺序快照")
         }
-    }
-
-    /// 获取所有存储的窗口数量（用于调试）
-    func getStoredWindowCount() -> Int {
-        return userDefaults.dictionaryRepresentation().keys
-            .filter { $0.hasPrefix(keyPrefix) }
-            .count
+        legacyKeys.forEach { defaults.removeObject(forKey: $0) }
+        return migratedCount
     }
 }
 
@@ -279,6 +281,12 @@ class WindowOrderStore {
         var rank: UInt64
         /// 最后一次出现该窗口的时间
         var lastSeen: Date
+        /// 最后一次激活的时间（合并自旧版 WindowActivityStore，作为排序的次级回退）
+        var lastActive: Date?
+        /// 首次见到该窗口的时间。
+        /// 旧版快照无此字段（解码为 nil），落盘时用 lastSeen 回填；
+        /// 程序坞预览按它排序，避免依赖会被系统回收复用的 CGWindowID。
+        var firstSeen: Date? = nil
     }
 
     /// 存储快照：记录 + 名次计数器
@@ -316,6 +324,30 @@ class WindowOrderStore {
         return snapshot
     }
 
+    /// 原子更新快照：mutation 在锁内对最新快照执行，写回也在锁内完成。
+    ///
+    /// "load → 计算 → save" 三步分离时，两个写者（如 firstSeen 重置与窗口顺序持久化）
+    /// 会互相覆盖：持久化用旧快照计算的 entries 保存后，会把期间发生的重置回滚掉。
+    /// 需要读-改-写语义的调用方必须走本方法。
+    func update(_ mutation: (inout Snapshot) -> Void) {
+        lock.lock()
+        if cached == nil {
+            if let data = userDefaults.data(forKey: storageKey),
+               let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) {
+                cached = snapshot
+            } else {
+                cached = .empty
+            }
+        }
+        var snapshot = cached!
+        mutation(&snapshot)
+        cached = snapshot
+        lock.unlock()
+
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        userDefaults.set(data, forKey: storageKey)
+    }
+
     /// 原子写入快照（单键写入，UserDefaults 保证整体替换）
     func save(_ snapshot: Snapshot) {
         lock.lock()
@@ -328,11 +360,66 @@ class WindowOrderStore {
     /// 清理超过保留期的记录，返回清理数量
     @discardableResult
     func prune(olderThan cutoff: Date) -> Int {
-        let snapshot = load()
-        let kept = snapshot.entries.filter { $0.value.lastSeen >= cutoff }
-        guard kept.count != snapshot.entries.count else { return 0 }
-        save(Snapshot(entries: kept, counter: snapshot.counter))
-        return snapshot.entries.count - kept.count
+        var removedCount = 0
+        update { snapshot in
+            let kept = snapshot.entries.filter { $0.value.lastSeen >= cutoff }
+            removedCount = snapshot.entries.count - kept.count
+            guard removedCount > 0 else { return }
+            snapshot.entries = kept
+        }
+        return removedCount
+    }
+
+    /// 更新某个身份键的最后激活时间（只更新已存在的记录，不创建）。
+    ///
+    /// 激活事件即时写入，保证重启后 lastActiveTime 回退值尽量新鲜；
+    /// 新窗口的名次记录由 persistWindowOrder 落盘时创建，此处不抢这个职责。
+    func updateLastActiveTime(identityKey: String, time: Date) {
+        update { snapshot in
+            guard var entry = snapshot.entries[identityKey] else { return }
+            entry.lastActive = time
+            snapshot.entries[identityKey] = entry
+        }
+    }
+
+    /// 读取某个身份键的最后激活时间
+    func lastActiveTime(identityKey: String) -> Date? {
+        load().entries[identityKey]?.lastActive
+    }
+
+    /// 重置某个身份键的首次见到时间（会话内新出现的窗口身份）。
+    ///
+    /// 身份键是 bundleID+标题：重开一个曾经打开过、后来关闭的同名文件时，
+    /// 会命中保留期内的旧记录并继承其 firstSeen，导致程序坞预览排序跳到最前。
+    /// 窗口在会话内首次创建（或标题从空变为可知）时调用，把 firstSeen 锚定为当前时间——
+    /// 新窗口从末尾开始排列，与用户预期一致。记录不存在时创建（rank 0 由下次落盘重编号）。
+    func resetFirstSeen(identityKey: String, at date: Date) {
+        var hadRecord = false
+        var oldFirstSeen: Date?
+        update { snapshot in
+            if var entry = snapshot.entries[identityKey] {
+                hadRecord = true
+                oldFirstSeen = entry.firstSeen
+                guard entry.firstSeen != date else { return }
+                entry.firstSeen = date
+                entry.lastSeen = date
+                snapshot.entries[identityKey] = entry
+                return
+            }
+            snapshot.entries[identityKey] = WindowOrderStore.Entry(
+                rank: 0,
+                lastSeen: date,
+                lastActive: nil,
+                firstSeen: date
+            )
+        }
+        // #region debug-point dock-sort-evidence
+        Logger.operation(
+            "firstSeen重置",
+            detail: "key=\(identityKey) 已有记录=\(hadRecord) 旧firstSeen=\(oldFirstSeen.map { DateFormatter.localizedString(from: $0, dateStyle: .short, timeStyle: .medium) } ?? "无")",
+            result: "锚定为 \(DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .medium))"
+        )
+        // #endregion
     }
 
     /// 清空全部记录（测试与"重置设置"使用）

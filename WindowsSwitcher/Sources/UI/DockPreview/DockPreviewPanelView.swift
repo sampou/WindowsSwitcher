@@ -123,9 +123,11 @@ class DockPreviewManager: ObservableObject {
     private func handleHoveredIndexChange(_ index: Int?) {
         if let index = index, index < previewItems.count {
             let item = previewItems[index]
-            largePreviewItem = item
+            // 必须先更新尺寸再发布 largePreviewItem：发布会被 AppDelegate 同步消费，
+            // showLargePreview 用 largePreviewWidth/Height 计算降级截图的目标尺寸，
+            // 顺序颠倒会让首次悬停拿到旧的默认值（600×400），降级图被画得过小。
             calculateLargePreviewPosition(for: item, at: index)
-            isLargePreviewVisible = true
+            largePreviewItem = item
         } else {
             isLargePreviewVisible = false
             largePreviewItem = nil
@@ -244,11 +246,27 @@ class DockPreviewManager: ObservableObject {
             return item
         }
 
+        // 后台补齐 AX 标题：后台应用的 CG 标题为空，卡片会失去可辨认的标识
+        loadAXTitles(for: sortedWindows, generation: previewGeneration)
+
         // 先同步填充已有缓存，面板显示时立即有图；随后强制异步刷新为最新截图。
         previewImages = Dictionary(uniqueKeysWithValues: windows.compactMap { window in
             guard let cached = previewGenerator.getCachedPreviewSync(for: window) else { return nil }
             return (window.id, cached)
         })
+        // #region debug-point dock-thumb-cachestate
+        // 取证：缓存未命中的窗口会先显示占位图标，是"图片很小"的头号嫌疑
+        Logger.operation("Dock 缩略图缓存状态",
+            detail: windows.map { w in
+                "ID \(w.id) 缓存=\(previewImages[w.id] != nil) 最小化=\(w.isMinimized) 隐藏=\(w.isHidden) 在屏=\(w.isOnScreen)"
+            }.joined(separator: "; "),
+            result: "共\(windows.count)窗 命中\(previewImages.count)")
+        // 取证：顺序 = CGWindowID 升序；同一应用两次悬停的"标题(ID)"序列若发生轮转，
+        // 说明窗口被应用内部重建导致 ID 变化
+        Logger.operation("Dock 预览窗口序列",
+            detail: sortedWindows.map { "\($0.windowTitle)(ID \($0.id))" }.joined(separator: " → "),
+            result: "bundle=\(bundleID) 共\(sortedWindows.count)窗")
+        // #endregion
         preloadFirstPreviewAndShow(for: sortedWindows)
     }
 
@@ -268,11 +286,25 @@ class DockPreviewManager: ObservableObject {
                 for window in windows {
                     // 最小化窗口没有可截图内容：沿用缓存中的上一次截图，不做强制刷新，
                     // 避免用空白图覆盖掉缓存里的最后一帧。
-                    guard !window.isMinimized else { return }
+                    // 这里必须 continue 而不是 return：return 会结束整个任务组，
+                    // 排在最小化窗口之后的窗口将永远拿不到刷新后的缩略图，
+                    // 卡片上显示的是旧截图（甚至属于另一个窗口的画面）。
+                    guard !window.isMinimized else { continue }
                     group.addTask {
-                        guard !Task.isCancelled,
-                              let image = await self.previewGenerator.generateRealtimePreview(for: window, size: size)
-                        else { return }
+                        guard !Task.isCancelled else { return }
+                        let image = await self.previewGenerator.generateRealtimePreview(for: window, size: size)
+                        // #region debug-point dock-thumb-capture
+                        // 取证：截图失败会让占位图标一直停留在卡片上
+                        if let image {
+                            if let rep = image.representations.first {
+                                Logger.debug("[dbg-thumb] win=\(window.id) 截图成功 pixels=\(rep.pixelsWide)x\(rep.pixelsHigh) logical=\(image.size)")
+                            }
+                        } else {
+                            Logger.operation("Dock 缩略图截图失败", detail: "win=\(window.id) bundle=\(window.bundleIdentifier) size=\(size)",
+                                             result: "nil，卡片保持占位图标")
+                        }
+                        // #endregion
+                        guard !Task.isCancelled, image != nil else { return }
                         await MainActor.run {
                             guard self.previewGeneration == generation,
                                   self.previewItems.contains(where: { $0.id == window.id }),
@@ -282,6 +314,44 @@ class DockPreviewManager: ObservableObject {
                     }
                 }
             }
+        }
+    }
+
+    /// 后台补齐 AX 窗口标题。
+    ///
+    /// CG 标题只有应用处于前台时才有值，后台应用在程序坞预览里会显示成一排
+    /// 没有标题的卡片——用户只能靠缩略图辨认，点到的窗口经常不是心里那个。
+    /// AX 标题在后台依然可用（TRAE 的两个窗口分别是 "uniapp-model" 和
+    /// "WindowsSwitcher"），补上标题后卡片才是一一对应的。
+    private func loadAXTitles(for windows: [WindowModel], generation: UInt64) {
+        guard !windows.isEmpty else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            guard let manager = self else { return }
+            let titles = WindowIdentity.axTitles(for: windows)
+            await manager.applyAXTitles(titles, generation: generation)
+        }
+    }
+
+    /// 主线程应用 AX 标题：预览项与卡片标题都要跟着更新。
+    @MainActor
+    private func applyAXTitles(_ titles: [CGWindowID: String], generation: UInt64) {
+        guard previewGeneration == generation else { return }
+        previewItems = previewItems.map { item in
+            var updated = item
+            updated.axTitle = titles[item.id]
+            // CG 标题为空时（后台应用）用 AX 标题替换占位的应用名，
+            // 卡片上才有"这是哪个窗口"的标识。
+            updated.windowTitle = DockPreviewItem.displayTitle(
+                cgTitle: item.windowModel.windowTitle,
+                axTitle: titles[item.id],
+                appName: item.appName
+            )
+            return updated
+        }
+        // 大预览跟随悬停项更新，避免标题与卡片不一致
+        if let large = largePreviewItem,
+           let updated = previewItems.first(where: { $0.id == large.id }) {
+            largePreviewItem = updated
         }
     }
 
@@ -310,18 +380,70 @@ class DockPreviewManager: ObservableObject {
         hidePreview()
     }
 
-    /// 程序坞预览的窗口排序规则：只按创建时间（CGWindowID 升序）。
+    /// 程序坞预览的窗口排序规则：按持久化的"首次见到时间"升序（最旧在前）。
     ///
-    /// 与切换面板的"最近使用优先"是两套独立规则。切换面板按最近使用排序，
-    /// 程序坞预览按创建顺序排列——点击某个窗口不会改变它下次出现的位置。
+    /// 此前按 CGWindowID 升序近似"创建顺序"，但 CGWindowID 会被系统回收复用
+    /// （实测 Finder 窗口的 ID 在 81947 与 40 之间漂移 90 秒后复原），顺序会自己变化。
+    /// 现按身份键（bundleID + 标题）读取 WindowOrderStore 的 firstSeen 排序：
+    /// - 与最近使用无关：点击窗口不会改变它下次出现的位置；
+    /// - 重启后顺序不变（firstSeen 持久化）；
+    /// - 无记录的窗口排在有记录的之后，彼此按 CGWindowID 升序（近似创建顺序）。
     static func sortForDockPreview(_ windows: [WindowModel]) -> [WindowModel] {
-        windows.sorted { $0.id < $1.id }
+        let entries = WindowOrderStore.shared.load().entries
+        // #region debug-point dock-sort-evidence
+        // 取证：排序时每个窗口实际读到的 firstSeen——定位"新窗口未排到最后"的决定性证据
+        Logger.operation(
+            "Dock 排序依据",
+            detail: windows.map { w in
+                let key = WindowIdentity.key(for: w)
+                let firstSeen = entries[key]?.firstSeen.map {
+                    DateFormatter.localizedString(from: $0, dateStyle: .short, timeStyle: .medium)
+                } ?? "无记录"
+                return "\(w.windowTitle)(ID \(w.id)) key=\(key) firstSeen=\(firstSeen)"
+            }.joined(separator: " | "),
+            result: "共\(windows.count)窗"
+        )
+        // #endregion
+        return sortForDockPreview(windows, entries: entries)
+    }
+
+    /// 纯排序逻辑（注入记录，便于单元测试）。
+    static func sortForDockPreview(
+        _ windows: [WindowModel],
+        entries: [String: WindowOrderStore.Entry]
+    ) -> [WindowModel] {
+        windows.sorted { lhs, rhs in
+            let lhsFirstSeen = entries[WindowIdentity.key(for: lhs)]?.firstSeen
+            let rhsFirstSeen = entries[WindowIdentity.key(for: rhs)]?.firstSeen
+            switch (lhsFirstSeen, rhsFirstSeen) {
+            case let (l?, r?):
+                if l != r { return l < r }
+                // 同身份（同名窗口）共用记录，按 CGWindowID 稳定区分
+                return lhs.id < rhs.id
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            default:
+                return lhs.id < rhs.id
+            }
+        }
     }
 
     func selectItem(_ item: DockPreviewItem) {
         // 预览项是悬停时的快照：点击前窗口可能已关闭，或 CGWindowID 已被系统回收给其他窗口。
         // 直接激活旧快照会命中另一个窗口，因此先按窗口 ID 重新解析实时窗口再激活。
-        let target = WindowManager.shared.resolveWindowForActivation(item.windowModel)
+        // AX 标题一并传入：后台应用的 CG 标题为空，只有 AX 标题能确认"还是那个窗口"。
+        let target = WindowManager.shared.resolveWindowForActivation(
+            item.windowModel,
+            axTitle: item.axTitle
+        )
+
+        Logger.operation(
+            "程序坞预览点击",
+            detail: "\(item.appName) - \(item.windowTitle) (ID: \(item.windowModel.id), AX: \(item.axTitle ?? "-"))",
+            result: target.map { "解析到 ID \($0.id)" } ?? "解析失败，不激活"
+        )
 
         if let target {
             WindowManager.shared.activateWindow(target)
@@ -941,9 +1063,14 @@ struct DockPreviewItemView: View {
 
             // 优先显示 manager 的最新图片，其次显示当前预加载缓存，最后显示占位图标
             if let image = cachedImage {
+                // 铺满整个预览框：截图画布是 16:9 且内容 aspect-fit 居中，透明边烘焙在像素里，
+                // 单靠 .fill 无法放大内容。按窗口与画布的宽高比差放大后居中裁切，
+                // 接近 16:9 的窗口几乎不受影响，竖长/方形窗口不再显示成"小图"。
                 Image(nsImage: image)
                     .resizable()
-                    .aspectRatio(contentMode: .fit)
+                    .aspectRatio(contentMode: .fill)
+                    .scaleEffect(thumbnailZoom)
+                    .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: DesignTokens.WindowItem.previewCornerRadius))
             } else {
                 Image(nsImage: item.appIcon)
@@ -971,16 +1098,20 @@ struct DockPreviewItemView: View {
                 }
             }
         }
-        // 使用实际窗口比例
-        .aspectRatio(windowAspectRatio, contentMode: .fit)
+        // 铺满整个预览框：不再按窗口真实宽高比收缩绘制区。
+        // 之前用 .aspectRatio(windowAspectRatio, .fit) 时，非 16:9 窗口的缩略图
+        // 会明显小于卡片框（竖长窗口只占一半宽度），被感知为"图片很小"。
     }
 
-    // 计算实际窗口的宽高比
-    private var windowAspectRatio: CGFloat {
+    /// 缩略图放大倍数：截图画布固定 16:9，内容按窗口宽高比 aspect-fit 居中、透明边烘焙在像素里。
+    /// 按窗口宽高比与画布宽高比的比值放大，居中裁切后内容正好铺满预览框。
+    private var thumbnailZoom: CGFloat {
+        let canvasAspect = previewWidth / previewHeight
         let width = item.windowModel.frame.width
         let height = item.windowModel.frame.height
-        guard width > 0 && height > 0 else { return 16.0 / 9.0 }
-        return width / height
+        guard width > 0 && height > 0 else { return 1 }
+        let windowAspect = width / height
+        return max(canvasAspect / windowAspect, windowAspect / canvasAspect)
     }
 
     private var backgroundColor: Color {
@@ -995,9 +1126,13 @@ struct DockPreviewItemView: View {
 struct DockPreviewItem: Identifiable {
     let id: CGWindowID
     let windowModel: WindowModel
-    let windowTitle: String
+    /// 卡片上显示的窗口标题：CG 标题为空时用 AX 标题补齐
+    var windowTitle: String
     let appName: String
     let appIcon: NSImage
+
+    /// AX 标题：后台应用的 CG 标题为空，AX 标题才是能区分同一应用多个窗口的身份标识
+    var axTitle: String?
 
     // 共享的 PreviewGenerator 引用
     var previewGenerator: PreviewGenerator?
@@ -1005,10 +1140,25 @@ struct DockPreviewItem: Identifiable {
     init(windowModel: WindowModel) {
         self.id = windowModel.id
         self.windowModel = windowModel
-        self.windowTitle = windowModel.windowTitle.isEmpty ? windowModel.appName : windowModel.windowTitle
+        self.windowTitle = Self.displayTitle(
+            cgTitle: windowModel.windowTitle,
+            axTitle: nil,
+            appName: windowModel.appName
+        )
         self.appName = windowModel.appName
         self.appIcon = windowModel.appIcon
+        self.axTitle = nil
         self.previewGenerator = nil
+    }
+
+    /// 卡片上显示的窗口标题。
+    ///
+    /// CG 标题只有应用处于前台时才有值，后台应用在程序坞预览里会退化成一个图标；
+    /// AX 标题在后台依然可用，是区分同一应用多个窗口的唯一可靠标识。
+    static func displayTitle(cgTitle: String, axTitle: String?, appName: String) -> String {
+        if !cgTitle.isEmpty { return cgTitle }
+        if let axTitle, !axTitle.isEmpty { return axTitle }
+        return appName
     }
 }
 
@@ -1153,18 +1303,22 @@ struct LargeDockPreviewView: View {
 
     @State private var previewImage: NSImage?
     @State private var isLoading = true
+    /// 显示瞬间实测的窗口边界。悬停时的 `windowModel.frame` 是快照，可能过时/偏小，
+    /// 导致画面按旧尺寸绘制而整体缩小（0.0.234 回归）；实测边界保证预览 == 窗口实际尺寸。
+    @State private var displayFrame: CGRect?
 
     var body: some View {
         // 完全参考切换器背景预览 BackgroundPreviewContainer 的布局方式
         ZStack {
             if let image = previewImage {
-                let windowFrame = item.windowModel.frame
+                // 优先用显示瞬间实测的窗口边界绘制；实测失败才退回悬停时的快照。
+                let frame = displayFrame ?? item.windowModel.frame
 
                 // 窗口的尺寸和位置
-                let imgWidth = image.size.width
-                let imgHeight = image.size.height
-                let imgX = windowFrame.origin.x
-                let imgY = windowFrame.origin.y
+                let imgWidth = frame.width
+                let imgHeight = frame.height
+                let imgX = frame.origin.x
+                let imgY = frame.origin.y
 
                 ZStack {
                     Color.clear
@@ -1182,15 +1336,30 @@ struct LargeDockPreviewView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .shadow(color: .black.opacity(0.3), radius: 20, x: 0, y: 10)
         .task(id: item.id, priority: .userInitiated) {
+            refreshDisplayFrame()
             await refreshFullResolutionPreview(forceRefresh: false)
 
             // 鼠标停留在大预览上时仍持续刷新，避免只命中旧的全分辨率缓存。
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard !Task.isCancelled else { return }
+                refreshDisplayFrame()
                 await refreshFullResolutionPreview(forceRefresh: true)
             }
         }
+    }
+
+    /// 显示前与每次刷新前实测窗口边界；与快照不一致时打日志取证。
+    private func refreshDisplayFrame() {
+        guard let fresh = WindowManager.currentBounds(of: item.id) else { return }
+        let snapshot = item.windowModel.frame
+        displayFrame = fresh
+        if abs(fresh.width - snapshot.width) > 1 || abs(fresh.height - snapshot.height) > 1 {
+            Logger.operation("大预览frame偏差",
+                detail: "win=\(item.id) 快照=\(snapshot) 实测=\(fresh) 标题=\(item.windowModel.windowTitle)",
+                result: "绘制采用实测边界")
+        }
+        Logger.debug("[dbg-large] win=\(item.id) 快照=\(snapshot) 实测=\(fresh)")
     }
 
     /// 先同步显示共享的全分辨率缓存，再以同一缓存源刷新，避免悬停时长期停留在旧图。
@@ -1203,6 +1372,9 @@ struct LargeDockPreviewView: View {
         if let cached = previewGenerator.getCachedFullResolutionPreviewSync(for: item.windowModel) {
             previewImage = cached
             isLoading = false
+            // #region debug-point large-preview-source
+            Logger.debug("[dbg-large] win=\(item.id) 来源=全分辨率缓存 pixels=\(cached.size) frame=\(item.windowModel.frame)")
+            // #endregion
         }
 
         if let image = await previewGenerator.generateFullResolutionPreview(
@@ -1212,8 +1384,15 @@ struct LargeDockPreviewView: View {
         ) {
             previewImage = image
             isLoading = false
+            // #region debug-point large-preview-source
+            Logger.operation("大预览图像源",
+                detail: "win=\(item.id) 来源=实时截图 pixels=\(image.size) frame=\(item.windowModel.frame) 标题=\(item.windowModel.windowTitle)")
+            // #endregion
         } else if previewImage == nil {
             // 全分辨率截图不可用时才降级到实时缩略图。
+            // #region debug-point large-preview-source
+            Logger.operation("大预览降级", detail: "win=\(item.id) frame=\(item.windowModel.frame)", result: "全分辨率截图失败，降级实时缩略图")
+            // #endregion
             await loadRealTimePreview()
         }
     }
@@ -1227,6 +1406,10 @@ struct LargeDockPreviewView: View {
             await MainActor.run {
                 self.previewImage = image
                 self.isLoading = false
+                // #region debug-point large-preview-source
+                Logger.operation("大预览图像源",
+                    detail: "win=\(item.id) 来源=降级缩略图 pixels=\(image.size) 绘制frame=\(item.windowModel.frame) target=\(targetSize)")
+                // #endregion
             }
         } else {
             await MainActor.run {

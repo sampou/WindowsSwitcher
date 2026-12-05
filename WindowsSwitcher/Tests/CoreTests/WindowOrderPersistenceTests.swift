@@ -289,6 +289,135 @@ final class WindowOrderPersistenceTests: XCTestCase {
         XCTAssertEqual(WindowOrderStore.shared.load().entries.count, 1)
     }
 
+    // MARK: - lastActiveTime（合并自旧版活动存储）
+
+    func testUpdateLastActiveTimeOnlyTouchesExistingEntries() {
+        let now = Date()
+        WindowOrderStore.shared.save(WindowOrderStore.Snapshot(
+            entries: ["com.test.a|A": WindowOrderStore.Entry(rank: 7, lastSeen: now)],
+            counter: 7
+        ))
+        let activityTime = now.addingTimeInterval(-60)
+        WindowOrderStore.shared.updateLastActiveTime(identityKey: "com.test.a|A", time: activityTime)
+        WindowOrderStore.shared.updateLastActiveTime(identityKey: "com.test.missing|M", time: activityTime)
+
+        let loaded = WindowOrderStore.shared.load()
+        XCTAssertEqual(loaded.entries["com.test.a|A"]?.lastActive, activityTime, "已存在的记录要更新激活时间")
+        XCTAssertNil(loaded.entries["com.test.missing|M"], "不存在的记录不能被凭空创建")
+        XCTAssertEqual(loaded.entries["com.test.a|A"]?.rank, 7, "更新激活时间不能动名次")
+    }
+
+    /// 会话内新出现的窗口身份要重置 firstSeen：重开同名旧文件不能继承陈旧的首次见到时间，
+    /// 否则程序坞预览里新窗口会跳到最前面（2026-12-02 TRAE 复现）。
+    func testResetFirstSeenAnchorsStaleRecordToNow() {
+        let now = Date()
+        let staleFirstSeen = now.addingTimeInterval(-5 * 24 * 60 * 60)
+        WindowOrderStore.shared.save(WindowOrderStore.Snapshot(
+            entries: ["cn.test.trae|index.vue — BigModelProxy": WindowOrderStore.Entry(
+                rank: 1, lastSeen: staleFirstSeen, lastActive: nil, firstSeen: staleFirstSeen
+            )],
+            counter: 1
+        ))
+
+        WindowOrderStore.shared.resetFirstSeen(
+            identityKey: "cn.test.trae|index.vue — BigModelProxy",
+            at: now
+        )
+
+        let entry = WindowOrderStore.shared.load().entries["cn.test.trae|index.vue — BigModelProxy"]
+        XCTAssertEqual(entry?.firstSeen, now, "重开同名文件时 firstSeen 必须锚定为当前时间")
+        XCTAssertEqual(entry?.rank, 1, "重置 firstSeen 不能动名次（切换器顺序不受影响）")
+    }
+
+    /// resetFirstSeen 对没有记录的身份键会创建带当前 firstSeen 的记录。
+    func testResetFirstSeenCreatesEntryForUnknownIdentity() {
+        WindowOrderStore.shared.reset()
+        let now = Date()
+        WindowOrderStore.shared.resetFirstSeen(identityKey: "com.test.new|N", at: now)
+
+        let entry = WindowOrderStore.shared.load().entries["com.test.new|N"]
+        XCTAssertEqual(entry?.firstSeen, now, "新身份的记录应带当前 firstSeen")
+        XCTAssertEqual(entry?.lastSeen, now)
+    }
+
+    /// update 与 resetFirstseen 串行化：原子更新必须看到此前所有写入（含重置），
+    /// 否则持久化用旧快照保存会把重置回滚掉（新窗口重新排到最前，2026-12-05 Chrome 复现）。
+    func testUpdateObservesPriorResetWithoutOverwrite() {
+        let stale = Date(timeIntervalSince1970: 1_000)
+        let resetTime = Date()
+        WindowOrderStore.shared.save(WindowOrderStore.Snapshot(
+            entries: ["com.test.chrome|新标签页": WindowOrderStore.Entry(
+                rank: 1, lastSeen: stale, lastActive: nil, firstSeen: stale
+            )],
+            counter: 1
+        ))
+
+        WindowOrderStore.shared.resetFirstSeen(identityKey: "com.test.chrome|新标签页", at: resetTime)
+
+        // 模拟持久化的原子更新：基于最新快照计算并整体替换 entries，重置必须被保留
+        var observedFirstSeen: Date?
+        WindowOrderStore.shared.update { snapshot in
+            observedFirstSeen = snapshot.entries["com.test.chrome|新标签页"]?.firstSeen
+            snapshot.entries["com.test.chrome|新标签页"]?.lastSeen = resetTime
+        }
+
+        XCTAssertEqual(observedFirstSeen, resetTime, "原子更新必须看到此前发生的 firstSeen 重置")
+        XCTAssertEqual(
+            WindowOrderStore.shared.load().entries["com.test.chrome|新标签页"]?.firstSeen,
+            resetTime,
+            "持久化整体替换 entries 后重置不能被旧快照回滚"
+        )
+    }
+
+    func testLegacyActivityRecordsMigrateIntoSnapshotAndAreRemoved() {
+        let now = Date()
+        WindowOrderStore.shared.save(WindowOrderStore.Snapshot(
+            entries: ["com.test.legacy|L": WindowOrderStore.Entry(rank: 9, lastSeen: now)],
+            counter: 9
+        ))
+
+        let defaults = UserDefaults.standard
+        let legacyTime = now.addingTimeInterval(-300)
+        let legacyKey = LegacyWindowActivityStore.legacyKey(forIdentityKey: "com.test.legacy|L")
+        defaults.set(legacyTime.timeIntervalSince1970, forKey: legacyKey)
+        // 不匹配任何身份键的孤儿记录：迁移后应被删除
+        let orphanKey = LegacyWindowActivityStore.legacyKey(forIdentityKey: "com.test.orphan|O")
+        defaults.set(1.0, forKey: orphanKey)
+
+        let migrated = LegacyWindowActivityStore.migrateIntoOrderStore()
+
+        XCTAssertEqual(migrated, 1, "只有能匹配身份键的记录会计入迁移数")
+        let entry = WindowOrderStore.shared.load().entries["com.test.legacy|L"]
+        // 旧记录经 timeIntervalSince1970 存取，纪元换算有亚秒级浮点舍入，用精度比较
+        XCTAssertEqual(
+            entry?.lastActive?.timeIntervalSince1970 ?? 0,
+            legacyTime.timeIntervalSince1970,
+            accuracy: 0.001,
+            "旧激活时间要并入快照记录"
+        )
+        XCTAssertEqual(entry?.rank, 9, "迁移不能改名次")
+        XCTAssertNil(defaults.object(forKey: legacyKey), "迁移后旧键要删除")
+        XCTAssertNil(defaults.object(forKey: orphanKey), "孤儿旧键也要删除")
+
+        // 二次调用应无记录可迁移（幂等）
+        XCTAssertEqual(LegacyWindowActivityStore.migrateIntoOrderStore(), 0)
+    }
+
+    func testEntryLastActiveSurvivesRoundTrip() {
+        let now = Date()
+        let activityTime = now.addingTimeInterval(-120)
+        WindowOrderStore.shared.save(WindowOrderStore.Snapshot(
+            entries: ["com.test.a|A": WindowOrderStore.Entry(rank: 4, lastSeen: now, lastActive: activityTime)],
+            counter: 4
+        ))
+        // 旧版快照 JSON 没有 lastActive 字段，解码后应为 nil
+        WindowOrderStore.shared.save(WindowOrderStore.Snapshot(
+            entries: ["com.test.a|A": WindowOrderStore.Entry(rank: 5, lastSeen: now)],
+            counter: 5
+        ))
+        XCTAssertEqual(WindowOrderStore.shared.load().entries["com.test.a|A"]?.lastActive, nil)
+    }
+
     // MARK: - Helpers
 
     private func makeWindow(

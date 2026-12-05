@@ -62,3 +62,9 @@ Temporary Items
 
 # Logs
 *.log
+
+# AI 助手个人本地配置
+.claude/settings.local.json
+
+# 临时截图目录
+.screenshots/
