@@ -1,2 +1,5 @@
 # Shell scripts must use Unix line endings so macOS Bash can execute them.
 *.sh text eol=lf
+
+# codesign/AMFI 无法解析含 CR 的 entitlements，必须保持 LF
+*.entitlements text eol=lf
