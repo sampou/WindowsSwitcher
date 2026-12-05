@@ -968,6 +968,11 @@ class UpdateDownloadManager: NSObject, ObservableObject {
             // 静默安装：发送通知显示安装进度窗口
             Logger.operation("安装更新", detail: "启动静默安装")
             NotificationCenter.default.post(name: .showInstallProgress, object: nil)
+
+            // 静默安装完成后临时 DMG 同样不再需要，延迟清理（与手动路径一致）
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+                self?.cleanupTempFile()
+            }
         } else {
             // 手动安装：打开 DMG
             Logger.operation("安装更新", detail: "打开文件: \(fileURL.path)")
