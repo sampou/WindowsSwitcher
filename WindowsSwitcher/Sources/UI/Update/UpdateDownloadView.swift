@@ -209,38 +209,79 @@ class SilentInstaller: ObservableObject {
         }
     }
 
-    /// 安装应用（使用 osascript 请求管理员权限）
+    /// 安装应用（独立安装脚本 + 一次性管理员授权，Sparkle 同款模式）
+    ///
+    /// 之前的问题：AppleScript 第一条命令 killall 杀掉了正在执行安装的宿主进程自身，
+    /// 导致 Swift 侧状态机中断、UI 消失、无人重启应用、DMG 与备份残留。
+    /// 现改为：安装动作全部写入独立的临时 shell 脚本，由 osascript 一次性提权执行。
+    /// 即使本进程被 killall 终止，脚本作为独立进程仍会完成复制、失败回滚并重新拉起应用。
     private func installApp(from sourcePath: String) throws {
         DispatchQueue.main.async {
             self.state = .installing(progress: 0)
         }
 
-        Logger.operation("静默安装", detail: "开始复制应用")
+        Logger.operation("静默安装", detail: "生成并执行独立安装脚本")
 
         let targetPath = "/Applications/WindowsSwitcher.app"
-        let sourceAppPath = sourcePath
+        let installLogPath = Self.installLogPath.path
+        let mountPath = mountPoint ?? ""
+        let backupFilePath = backupPath?.path ?? ""
 
-        // 使用 osascript 执行 AppleScript，会弹出系统授权对话框
-        // 1. 终止运行中的 WindowsSwitcher 进程
-        // 2. 清除旧应用的扩展属性（避免指纹验证问题）
-        // 3. 删除旧版本
-        // 4. 使用 ditto 复制新版本（不保留隔离属性）
-        // 5. 修复权限
-        // 6. 清除新应用的扩展属性
-        let script = """
-        do shell script "killall WindowsSwitcher 2>/dev/null; sleep 1; if [ -d '\(targetPath)' ]; then xattr -cr '\(targetPath)'; rm -rf '\(targetPath)'; fi" with administrator privileges
-        do shell script "ditto --noqtn --norsrc '\(sourceAppPath)' '\(targetPath)'" with administrator privileges
-        do shell script "chmod -R 755 '\(targetPath)/Contents/MacOS/'" with administrator privileges
-        do shell script "xattr -cr '\(targetPath)'" with administrator privileges
+        let scriptContent = """
+        #!/bin/bash
+        LOG='\(installLogPath)'
+        SRC='\(sourcePath)'
+        MNT='\(mountPath)'
+        BAK='\(backupFilePath)'
+        APP='\(targetPath)'
+        {
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] 开始静默安装: $SRC -> $APP"
+        sleep 1
+        killall WindowsSwitcher 2>/dev/null || true
+        sleep 1
+        if [ -d "$APP" ]; then
+            xattr -cr "$APP" 2>/dev/null || true
+            rm -rf "$APP"
+        fi
+        if ditto --noqtn --norsrc "$SRC" "$APP"; then
+            chmod -R 755 "$APP/Contents/MacOS/" 2>/dev/null || true
+            xattr -cr "$APP" 2>/dev/null || true
+            hdiutil detach "$MNT" -force >/dev/null 2>&1 || true
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] 安装完成，重启应用"
+            open -a "$APP"
+        else
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] 复制失败，回滚备份: $BAK"
+            rm -rf "$APP"
+            cp -R "$BAK" "$APP"
+            hdiutil detach "$MNT" -force >/dev/null 2>&1 || true
+            open -a "$APP" 2>/dev/null || true
+            exit 1
+        fi
+        } >> "$LOG" 2>&1
+        exit 0
         """
 
+        // 写入临时脚本并赋予执行权限
+        let scriptURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WindowsSwitcher-install-\(UUID().uuidString).sh")
+        do {
+            try scriptContent.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+        } catch {
+            Logger.operation("静默安装", detail: "生成安装脚本失败: \(error.localizedDescription)", result: "失败")
+            throw InstallError.installFailed(L10n.format("生成安装脚本失败: %@", error.localizedDescription))
+        }
+        defer { try? FileManager.default.removeItem(at: scriptURL) }
+
+        // 一次性管理员授权执行脚本（只会弹出一次密码框）
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script]
+        process.arguments = [
+            "-e",
+            "do shell script \"bash '\(scriptURL.path)'\" with administrator privileges"
+        ]
 
-        let outputPipe = Pipe()
         let errorPipe = Pipe()
-        process.standardOutput = outputPipe
         process.standardError = errorPipe
 
         do {
@@ -254,17 +295,17 @@ class SilentInstaller: ObservableObject {
         if process.terminationStatus != 0 {
             let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
             let errorMessage = String(data: errorData, encoding: .utf8) ?? "未知错误"
-            Logger.operation("静默安装", detail: "安装失败: \(errorMessage)", result: "失败")
+            Logger.operation("静默安装", detail: "安装脚本失败: \(errorMessage)", result: "失败")
 
-            // 检查是否是用户取消
-            if errorMessage.contains("User canceled") {
+            // 用户取消授权：脚本尚未执行，系统未被改动，无需回滚
+            if errorMessage.contains("User canceled") || errorMessage.contains("用户取消") {
                 throw InstallError.permissionDenied
             }
 
             throw InstallError.installFailed(errorMessage)
         }
 
-        // 更新进度
+        // 更新进度（仅当宿主进程未被 killall 终止时才会走到这里，例如从非 /Applications 运行）
         DispatchQueue.main.async {
             self.state = .installing(progress: 1.0)
             self.progress = 1.0
@@ -278,35 +319,23 @@ class SilentInstaller: ObservableObject {
         Logger.operation("静默安装", detail: "应用复制完成")
     }
 
+    /// 静默安装独立日志（与 operations.log 分离，便于端到端排查）
+    static let installLogPath: URL = {
+        let logsDir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)
+            .first!.appendingPathComponent("Logs/WindowsSwitcher")
+        try? FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        return logsDir.appendingPathComponent("install.log")
+    }()
+
     /// 处理安装失败
+    ///
+    /// 回滚策略：
+    /// - 复制阶段失败：由安装脚本内部回滚（脚本持有备份路径，且不受宿主进程死亡影响）
+    /// - 授权取消 / 复制前的失败：系统未被改动，无需回滚
+    /// - 因此 Swift 侧不再执行 rm/cp 回滚（此前 NSAppleScript 在后台线程执行，违反
+    ///   NSAppleScript 的主线程约束，回滚大概率静默失败），只负责卸载 DMG 与上报状态
     private func handleFailure(error: InstallError, completion: @escaping (Result<Void, InstallError>) -> Void) {
         Logger.operation("静默安装", detail: "安装失败: \(error.localizedDescription)", result: "失败")
-
-        // 尝试回滚
-        if let backupPath = backupPath {
-            DispatchQueue.main.async {
-                self.state = .rollback
-            }
-
-            do {
-                // 使用 AppleScript 恢复备份
-                let targetPath = "/Applications/WindowsSwitcher.app"
-                let script = """
-                tell application "System Events"
-                    do shell script "if [ -d '\(targetPath)' ]; then rm -rf '\(targetPath)'; fi" with administrator privileges
-                    do shell script "cp -R '\(backupPath.path)' '\(targetPath)'" with administrator privileges
-                end tell
-                """
-
-                var errorInfo: NSDictionary?
-                if let scriptObject = NSAppleScript(source: script) {
-                    scriptObject.executeAndReturnError(&errorInfo)
-                    if errorInfo != nil {
-                        Logger.operation("静默安装", detail: "回滚失败", result: "失败")
-                    }
-                }
-            }
-        }
 
         // 清理：卸载 DMG
         if let mountPoint = mountPoint {
@@ -325,6 +354,31 @@ class SilentInstaller: ObservableObject {
         if let mountPoint = mountPoint {
             try? Self.unmountDMG(mountPath: mountPoint)
             self.mountPoint = nil
+        }
+    }
+
+    /// 清理过期备份（应用启动时调用）
+    ///
+    /// 此前备份只在安装成功路径之外的少数场景被清理，长期累积占用磁盘。
+    /// 统一规则：保留最近 7 天内的备份，其余删除。
+    static func cleanupOldBackups(olderThanDays days: Int = 7) {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let backupDir = appSupport.appendingPathComponent("WindowsSwitcher/Backups")
+        guard let contents = try? FileManager.default.contentsOfDirectory(atPath: backupDir.path),
+              !contents.isEmpty else { return }
+
+        let cutoff = Date().addingTimeInterval(-TimeInterval(days) * 86400)
+        var removed = 0
+        for name in contents {
+            let url = backupDir.appendingPathComponent(name)
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let modified = attrs[.modificationDate] as? Date,
+                  modified < cutoff else { continue }
+            try? FileManager.default.removeItem(at: url)
+            removed += 1
+        }
+        if removed > 0 {
+            Logger.operation("应用备份", detail: "清理 \(days) 天前过期备份 \(removed) 个", result: "成功")
         }
     }
 

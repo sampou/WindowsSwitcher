@@ -386,6 +386,9 @@ class UpdateService: ObservableObject {
     func startAutoCheck() {
         stopAutoCheck()
 
+        // 顺带清理过期备份（保留最近 7 天）
+        SilentInstaller.cleanupOldBackups()
+
         // 启动时检查一次（会自动判断是否超过最小间隔）
         Task {
             await checkForUpdateAndShowAlert()
