@@ -1409,20 +1409,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             Logger.error("switchPanelViewModel is nil! Cannot activate window.")
             return
         }
+        // 先隐藏面板（视觉即时响应），再做激活前的会话协调：
+        // 同应用会话的 prepareSelectedWindowForActivation 会触发全量窗口枚举
+        // （CGWindowList + AX 查询，可达几十至几百毫秒），不应阻塞 orderOut，
+        // 否则松手后面板会迟滞才消失。会话结束推迟到协调完成后执行。
+        hideSwitchPanelImmediately(keepSameAppSession: true)
         let target = vm.prepareSelectedWindowForActivation()
-        // 会话协调完成后立即隐藏；后续目标核验使用稳定 ID。
-        hideSwitchPanelImmediately()
+        vm.endSameAppSwitchSession()
         guard let target else { return }
         Logger.modifierState("释放")
         vm.activateWindowByID(target.id)
     }
 
     /// 立即隐藏切换面板（无动画，用于释放修饰键时）
+    /// - Parameter keepSameAppSession: 为 true 时不结束同应用切换会话，
+    ///   供“先隐藏后协调”路径在 orderOut 之后继续完成会话协调。
     @MainActor
-    private func hideSwitchPanelImmediately() {
+    private func hideSwitchPanelImmediately(keepSameAppSession: Bool = false) {
         switchPanelViewModel?.stopPreviewLoading()
         Logger.panelState("隐藏", detail: "immediately, wasSwitchModifierPressed=\(wasSwitchModifierPressed)")
-        switchPanelViewModel?.endSameAppSwitchSession()
+        if !keepSameAppSession {
+            switchPanelViewModel?.endSameAppSwitchSession()
+        }
 
         // 立即标记面板不可见
         isPanelVisible = false
@@ -1541,8 +1549,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                         // 面板已显示，在当前应用内切换窗口
                         NotificationCenter.default.post(name: .appSwitchHotKeyPressed, object: nil)
                     } else {
-                        // 面板未显示，显示面板并筛选当前应用的窗口
-                        Task { @MainActor in self.showSwitchPanel(appSwitchMode: true) }
+                        // 面板未显示，显示面板并筛选当前应用的窗口；
+                        // 显示后按应用内切换快捷键配置的修饰键做释放兜底校对
+                        Task { @MainActor in self.showSwitchPanel(appSwitchMode: true,
+                                                                  releaseCheckModifiers: hotKeyConfig.appSwitchModifiers) }
                     }
                 }
             }
@@ -1560,8 +1570,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                         // 面板已显示，反向切换当前应用的窗口
                         NotificationCenter.default.post(name: .appSwitchReverseHotKeyPressed, object: nil)
                     } else {
-                        // 面板未显示，显示面板并筛选当前应用的窗口（反向）
-                        Task { @MainActor in self.showSwitchPanel(reversed: true, appSwitchMode: true) }
+                        // 面板未显示，显示面板并筛选当前应用的窗口（反向）；
+                        // 显示后按应用内切换反向快捷键配置的修饰键做释放兜底校对
+                        Task { @MainActor in self.showSwitchPanel(reversed: true,
+                                                                  appSwitchMode: true,
+                                                                  releaseCheckModifiers: hotKeyConfig.appSwitchReverseModifiers) }
                     }
                 }
             }
@@ -2233,10 +2246,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         // 启动延迟定时器
         panelShowDelayTimer = Timer.scheduledTimer(withTimeInterval: effectiveDelay, repeats: false) { [weak self] _ in
             guard let self = self else { return }
-            // 延迟到期，显示面板
+            // 延迟到期，显示面板；显示后按触发快捷键配置的修饰键做释放兜底校对
             self.pendingSwitchWindow = nil
             Task { @MainActor in
-                self.showSwitchPanel(reversed: reversed)
+                self.showSwitchPanel(reversed: reversed,
+                                     releaseCheckModifiers: switchModifiers)
             }
         }
     }
@@ -2264,10 +2278,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     }
 
     // MARK: - 切换面板
+    /// - Parameter releaseCheckModifiers: 触发本次面板显示的快捷键所配置的修饰键集合
+    ///   （来自 configManager，用户可自定义）。非 nil 时，面板显示完成后立即校对
+    ///   该组修饰键的实时状态，若已全部释放则直接关闭面板（修复释放事件在显示
+    ///   流水线中被丢弃的竞态）。菜单入口等无修饰键场景传 nil 跳过校对。
     @MainActor
     func showSwitchPanel(
         reversed: Bool = false,
-        appSwitchMode: Bool = false
+        appSwitchMode: Bool = false,
+        releaseCheckModifiers: UInt32? = nil
     ) {
         // 面板显示前取消后台预取，避免与交互截图争抢共享队列
         cancelPreviewPrefetch()
@@ -2531,6 +2550,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
         // 监听选中窗口变化，更新背景预览
         setupSelectedWindowObserver(for: vm)
+
+        // 竞态兜底：修饰键释放事件可能落在「热键触发 → Task 调度 → 本函数前置段」的
+        // 窗口内，被全局/本地监听器以“面板不可见”为由丢弃；此后系统不会再发
+        // flagsChanged，面板将永久悬挂。显示完成后按触发快捷键实际配置的修饰键
+        // （可自定义，不限定某一组）校对实时状态：若已全部释放，说明释放发生在
+        // 显示流水线中，直接走关闭+激活路径。
+        if let releaseCheckModifiers {
+            if !checkModifiersPressed(modifierFlags: NSEvent.modifierFlags,
+                                      carbonModifiers: releaseCheckModifiers) {
+                Logger.flagsChanged("ShowTimeFallback: hotkey modifiers released during show pipeline (mask=0x\(String(releaseCheckModifiers, radix: 16))), closing panel")
+                activateSelectedAndHide()
+                return
+            }
+        }
     }
 
     // MARK: - 窗口布局 Action Panel
